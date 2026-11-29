@@ -149,17 +149,64 @@ static void test_euclidean_distance() {
     double d = SomVectorSpace::euclidean(a, b);
     check(std::fabs(d - 5.0) < 1e-9, "euclidean([0,0],[3,4]) == 5");
 
+    // Empty catalog: no node layout, so the node block falls back to plain L2.
+    SomVectorSpace space;
     vector<double> node_a = {1.0};
     vector<double> edge_a = {2.0};
     vector<double> node_b = {1.0};
     vector<double> edge_b = {2.0};
-    check(SomVectorSpace::distance(node_a, edge_a, node_b, edge_b) == 0.0, "distance of identical vectors is 0");
+    check(space.distance(node_a, edge_a, node_b, edge_b) == 0.0, "distance of identical vectors is 0");
 
     SomUnit unit;
     unit.node_vector = {0.0};
     unit.edge_vector = {0.0};
-    double unit_d = SomVectorSpace::distance(unit, node_a, edge_a);
+    double unit_d = space.distance(unit, node_a, edge_a);
     check(std::fabs(unit_d - (1.0 + 2.0)) < 1e-9, "distance(SomUnit, genome vectors) sums node+edge L2");
+}
+
+static void test_node_weight_normalisation() {
+    print_stage_header("SomVectorSpace::node_block_distance normalisation by node weight count");
+
+    // Layout: node 0 is a 10-weight gated node, node 1 a 1-weight simple node.
+    const vector<int32_t> counts = {10, 1};
+    const double delta = 0.5;
+    vector<double> base(11, 0.0);
+
+    vector<double> gated_differs = base;
+    for (int32_t w = 0; w < 10; w++) {
+        gated_differs[w] = delta;
+    }
+    vector<double> simple_differs = base;
+    simple_differs[10] = delta;
+
+    double d_gated = SomVectorSpace::node_block_distance(base, gated_differs, counts);
+    double d_simple = SomVectorSpace::node_block_distance(base, simple_differs, counts);
+    Log::info("10-weight node distance = %f, 1-weight node distance = %f\n", d_gated, d_simple);
+    check(std::fabs(d_gated - d_simple) < 1e-12, "10-weight and 1-weight nodes with equal per-weight difference give equal distance");
+    check(std::fabs(d_gated - delta) < 1e-12, "per-weight difference delta on one node gives distance delta");
+
+    // Unnormalised L2 would weight the gated node sqrt(10) times more.
+    double raw_gated = SomVectorSpace::euclidean(base, gated_differs);
+    check(std::fabs(raw_gated - delta * std::sqrt(10.0)) < 1e-12, "raw L2 of the gated node is sqrt(10) * delta (what we normalise away)");
+
+    // Both nodes differing adds in quadrature.
+    vector<double> both_differ = gated_differs;
+    both_differ[10] = delta;
+    double d_both = SomVectorSpace::node_block_distance(base, both_differ, counts);
+    check(std::fabs(d_both - delta * std::sqrt(2.0)) < 1e-12, "two differing nodes add in quadrature");
+
+    // Edges stay unnormalised: one weight each, plain L2.
+    SomVectorSpace space;
+    vector<double> edge_a = {0.0, 0.0};
+    vector<double> edge_b = {3.0, 4.0};
+    vector<double> no_nodes;
+    check(std::fabs(space.distance(no_nodes, edge_a, no_nodes, edge_b) - 5.0) < 1e-12, "edge block is plain L2");
+
+    // mu scales only the node block.
+    space.set_node_block_weight(2.0);
+    vector<double> node_a = {0.0};
+    vector<double> node_b = {1.0};
+    check(std::fabs(space.distance(node_a, edge_a, node_b, edge_b) - (2.0 * 1.0 + 5.0)) < 1e-12, "mu weights the node block only");
 }
 
 static EXAMM* make_examm(RNN_Genome* seed_genome, WeightRules* weight_rules, GenomeProperty* genome_property) {
@@ -292,11 +339,11 @@ static void test_genome_scenario() {
     }
 
     encode_pair(space, genome1, genome2, n1, e1, n2, e2);
-    double dist = SomVectorSpace::distance(n1, e1, n2, e2);
+    double dist = space.distance(n1, e1, n2, e2);
     Log::info("distance(genome1, genome2) = %f\n", dist);
     check(dist == 0.0, "identical genomes have distance 0");
 
-    double unit_dist = SomVectorSpace::distance(units[1], n1, e1);
+    double unit_dist = space.distance(units[1], n1, e1);
     Log::info("distance(unit[1]=zeros, genome1) = %f\n", unit_dist);
     check(unit_dist >= 0.0, "distance(unit, genome) is non-negative");
 
@@ -355,7 +402,7 @@ static void test_genome_scenario() {
     }
 
     encode_pair(space, genome1, genome2, n1, e1, n2, e2);
-    dist = SomVectorSpace::distance(n1, e1, n2, e2);
+    dist = space.distance(n1, e1, n2, e2);
     Log::info("distance(genome1, genome2) after mutation = %f\n", dist);
     if (dist == 0.0) {
         Log::info("NOTE: genomes still encode identically after mutation attempts\n");
@@ -388,7 +435,7 @@ static void test_genome_scenario() {
     );
 
     encode_pair(space, genome1, genome2, n1, e1, n2, e2);
-    dist = SomVectorSpace::distance(n1, e1, n2, e2);
+    dist = space.distance(n1, e1, n2, e2);
     Log::info("distance(genome1, genome2) after one-sided disable = %f\n", dist);
     check(dist > 0.0, "one-sided disable yields nonzero distance (zeros vs real weights)");
 
@@ -421,7 +468,7 @@ static void test_genome_scenario() {
 
     size_t node_innov_count_before = space.get_node_innovations().size();
     encode_pair(space, genome1, genome2, n1, e1, n2, e2);
-    dist = SomVectorSpace::distance(n1, e1, n2, e2);
+    dist = space.distance(n1, e1, n2, e2);
     Log::info("distance(genome1, genome2) after shared disable = %f\n", dist);
 
     compressed = space.compress(living, units);
@@ -445,7 +492,7 @@ static void test_genome_scenario() {
     // Re-encode after compress; vectors should be shorter.
     encode_pair(space, genome1, genome2, n1, e1, n2, e2);
     check(n1.size() == space.get_node_vector_size(), "encoded genome1 node vector matches compressed size");
-    dist = SomVectorSpace::distance(n1, e1, n2, e2);
+    dist = space.distance(n1, e1, n2, e2);
     Log::info("distance(genome1, genome2) after compress = %f\n", dist);
 
     // one-sided disabled node should still be in catalog (enabled on genome2)
@@ -486,6 +533,7 @@ int main(int argc, char** argv) {
 
     test_som_unit_methods();
     test_euclidean_distance();
+    test_node_weight_normalisation();
     test_genome_scenario();
 
     Log::info("\n========== SUMMARY: %d passed, %d failed ==========\n", g_pass, g_fail);

@@ -10,7 +10,15 @@
 #include "rnn/rnn_node_interface.hxx"
 #include "rnn/rnn_recurrent_edge.hxx"
 
-SomVectorSpace::SomVectorSpace() : node_vector_size(0), edge_vector_size(0) {
+SomVectorSpace::SomVectorSpace() : node_vector_size(0), edge_vector_size(0), node_block_weight(1.0) {
+}
+
+void SomVectorSpace::set_node_block_weight(double mu) {
+    node_block_weight = mu;
+}
+
+double SomVectorSpace::get_node_block_weight() const {
+    return node_block_weight;
 }
 
 size_t SomVectorSpace::get_node_vector_size() const {
@@ -255,15 +263,51 @@ double SomVectorSpace::euclidean(const vector<double>& a, const vector<double>& 
     return std::sqrt(sum);
 }
 
+double SomVectorSpace::node_block_distance(
+    const vector<double>& node_a, const vector<double>& node_b, const vector<int32_t>& node_weight_counts
+) {
+    size_t length = std::max(node_a.size(), node_b.size());
+    auto squared_diff = [&](size_t i) {
+        double a = i < node_a.size() ? node_a[i] : 0.0;
+        double b = i < node_b.size() ? node_b[i] : 0.0;
+        return (a - b) * (a - b);
+    };
+
+    double sum = 0.0;
+    size_t offset = 0;
+    for (int32_t count : node_weight_counts) {
+        if (offset >= length) {
+            break;
+        }
+        if (count <= 0) {
+            continue;
+        }
+        double block = 0.0;
+        for (int32_t w = 0; w < count && offset < length; w++, offset++) {
+            block += squared_diff(offset);
+        }
+        sum += block / (double) count;
+    }
+    // Anything beyond the catalogued layout is compared unnormalised.
+    for (; offset < length; offset++) {
+        sum += squared_diff(offset);
+    }
+    return std::sqrt(sum);
+}
+
+double SomVectorSpace::node_block_distance(const vector<double>& node_a, const vector<double>& node_b) const {
+    return node_block_distance(node_a, node_b, node_weight_counts);
+}
+
 double SomVectorSpace::distance(
     const vector<double>& node_a, const vector<double>& edge_a, const vector<double>& node_b,
     const vector<double>& edge_b
-) {
-    return euclidean(node_a, node_b) + euclidean(edge_a, edge_b);
+) const {
+    return node_block_weight * node_block_distance(node_a, node_b) + euclidean(edge_a, edge_b);
 }
 
 double SomVectorSpace::distance(
     const SomUnit& unit, const vector<double>& genome_node, const vector<double>& genome_edge
-) {
+) const {
     return distance(unit.node_vector, unit.edge_vector, genome_node, genome_edge);
 }

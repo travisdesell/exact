@@ -1,0 +1,600 @@
+#include <algorithm>
+#include <cmath>
+#include <string>
+using std::string;
+#include <vector>
+using std::vector;
+
+#include <functional>
+using std::function;
+
+#include <random>
+using std::minstd_rand0;
+using std::uniform_real_distribution;
+
+#include "common/arguments.hxx"
+#include "common/log.hxx"
+#include "examm/examm.hxx"
+#include "examm/island_speciation_strategy.hxx"
+#include "examm/som_speciation_strategy.hxx"
+#include "rnn/generate_nn.hxx"
+#include "rnn/genome_property.hxx"
+#include "rnn/rnn_genome.hxx"
+#include "weights/weight_rules.hxx"
+
+static int32_t g_pass = 0;
+static int32_t g_fail = 0;
+
+static void check(bool condition, const string& label) {
+    if (condition) {
+        Log::info("PASS: %s\n", label.c_str());
+        g_pass++;
+    } else {
+        Log::error("FAIL: %s\n", label.c_str());
+        g_fail++;
+    }
+}
+
+static bool same_units(const vector<SomUnit>& a, const vector<SomUnit>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (a[i].node_vector != b[i].node_vector || a[i].edge_vector != b[i].edge_vector) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static SomSpeciationStrategy* make_initialized_strategy(RNN_Genome* seed, double noise, uint32_t som_seed) {
+    vector<string> types = {"simple"};
+    SomSpeciationStrategy* s = new SomSpeciationStrategy(
+        3, 3, 2, 0.7, 0.2, 0.1, seed, 1, /*alpha*/ 0.1, /*sigma*/ 1.0, 0.0, 0.0, 50, types
+    );
+    s->set_prototype_initialization(noise, som_seed);
+    function<void(int32_t, RNN_Genome*)> no_mutate = [](int32_t, RNN_Genome*) {};
+    s->initialize_population(no_mutate);
+    return s;
+}
+
+// G6: prototypes start at the seed encoding plus noise from a SOM-only stream.
+static void test_prototype_initialization(RNN_Genome* seed) {
+    Log::info("\n========== G6: prototype initialisation ==========\n");
+    SomSpeciationStrategy* exact_seed = make_initialized_strategy(seed, 0.0, 7);
+    SomSpeciationStrategy* a = make_initialized_strategy(seed, 0.1, 7);
+    SomSpeciationStrategy* b = make_initialized_strategy(seed, 0.1, 7);
+    SomSpeciationStrategy* c = make_initialized_strategy(seed, 0.1, 8);
+
+    const vector<SomUnit>& base = exact_seed->get_units();
+    const vector<SomUnit>& ua = a->get_units();
+    check(!base[0].node_vector.empty() && !base[0].edge_vector.empty(), "prototypes are sized to the seed catalogue");
+
+    bool zero_noise_all_seed = true;
+    for (const SomUnit& u : base) {
+        if (u.node_vector != base[0].node_vector || u.edge_vector != base[0].edge_vector) {
+            zero_noise_all_seed = false;
+        }
+    }
+    bool seed_not_zero = false;
+    for (double w : base[0].edge_vector) {
+        if (w != 0.0) {
+            seed_not_zero = true;
+        }
+    }
+    check(zero_noise_all_seed && seed_not_zero, "with noise 0 every prototype equals the (non-zero) seed encoding");
+
+    bool distinct = true;
+    for (size_t i = 0; i < ua.size(); i++) {
+        for (size_t j = i + 1; j < ua.size(); j++) {
+            if (ua[i].node_vector == ua[j].node_vector && ua[i].edge_vector == ua[j].edge_vector) {
+                distinct = false;
+            }
+        }
+    }
+    check(distinct, "noisy prototypes are pairwise distinct, so BMU search has no ties");
+
+    double max_dev = 0.0;
+    for (size_t u = 0; u < ua.size(); u++) {
+        for (size_t w = 0; w < ua[u].node_vector.size(); w++) {
+            max_dev = std::max(max_dev, std::fabs(ua[u].node_vector[w] - base[0].node_vector[w]));
+        }
+        for (size_t w = 0; w < ua[u].edge_vector.size(); w++) {
+            max_dev = std::max(max_dev, std::fabs(ua[u].edge_vector[w] - base[0].edge_vector[w]));
+        }
+    }
+    Log::info("max |prototype - seed encoding| = %f\n", max_dev);
+    check(max_dev > 0.0 && max_dev <= 0.1, "every prototype entry is within +-0.1 of the seed encoding");
+
+    check(same_units(b->get_units(), ua), "same som_seed gives identical prototypes");
+    check(!same_units(c->get_units(), ua), "a different som_seed gives different prototypes");
+
+    delete exact_seed;
+    delete a;
+    delete b;
+    delete c;
+}
+
+// G4 and G5: fill from the seed without inserting anything, then breed only from occupied units.
+static void test_fill_and_round_robin(RNN_Genome* seed) {
+    Log::info("\n========== G4/G5: fill phase and round robin over occupied units ==========\n");
+    vector<string> types = {"simple"};
+    WeightRules* weight_rules = new WeightRules();
+    GenomeProperty* genome_property = new GenomeProperty();
+    genome_property->set_bp_iterations(1);
+
+    // 3x3 units, niche size 2: the fill phase is 18 genomes.
+    SomSpeciationStrategy* s = new SomSpeciationStrategy(3, 3, 2, 0.7, 0.2, 0.1, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
+    EXAMM* examm = new EXAMM(
+        2, 9, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0
+    );
+    examm->set_possible_node_types(types);
+
+    minstd_rand0 generator(123);
+    uniform_real_distribution<double> rng_0_1(0.0, 1.0);
+    function<void(int32_t, RNN_Genome*)> mutate_fn = [examm](int32_t n, RNN_Genome* g) { examm->mutate(n, g); };
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover_fn = [examm](RNN_Genome* x, RNN_Genome* y) {
+        return examm->crossover(x, y);
+    };
+
+    auto living = [s]() {
+        int32_t n = 0;
+        for (int32_t u = 0; u < s->get_number_units(); u++) {
+            n += s->get_unit_size(u);
+        }
+        return n;
+    };
+
+    vector<RNN_Genome*> fill;
+    bool all_fill_group = true;
+    for (int32_t i = 0; i < 18; i++) {
+        RNN_Genome* g = s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+        if (g->get_group_id() != -1) {
+            all_fill_group = false;
+        }
+        fill.push_back(g);
+    }
+    check(all_fill_group, "fill-phase children carry group id -1");
+    check(s->get_evaluated_genomes() == 0, "G5: generating 18 children inserts nothing (evaluated_genomes stays 0)");
+    check(living() == 0, "G5: no unevaluated copy enters any unit");
+
+    RNN_Genome* extra = s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+    check(extra->get_group_id() == -1, "with nothing evaluated yet, generation keeps filling from the seed");
+    delete extra;
+
+    // "Evaluate" three fill children: insert them as the master would.
+    s->insert_genome(fill[0]);
+    s->insert_genome(fill[7]);
+    s->insert_genome(fill[13]);
+    check(s->get_evaluated_genomes() == 3, "evaluated_genomes counts only the three real inserts");
+
+    vector<int32_t> occupied;
+    for (int32_t u = 0; u < s->get_number_units(); u++) {
+        if (s->get_unit_size(u) > 0) {
+            occupied.push_back(u);
+        }
+    }
+    Log::info("occupied units after 3 inserts: %d\n", (int32_t) occupied.size());
+    check(!occupied.empty(), "inserted genomes landed in at least one unit");
+
+    bool only_occupied = true;
+    vector<int32_t> seen(s->get_number_units(), 0);
+    int32_t living_before = living();
+    for (int32_t i = 0; i < 3 * s->get_number_units(); i++) {
+        RNN_Genome* g = s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+        int32_t unit = g->get_group_id();
+        if (unit < 0 || s->get_unit_size(unit) == 0) {
+            only_occupied = false;
+        } else {
+            seen[unit]++;
+        }
+        delete g;
+    }
+    check(only_occupied, "G4: after the fill phase every child is bred for an occupied unit");
+    bool all_visited = true;
+    for (int32_t u : occupied) {
+        if (seen[u] == 0) {
+            all_visited = false;
+        }
+    }
+    check(all_visited, "G4: round robin visits every occupied unit");
+    check(living() == living_before && s->get_evaluated_genomes() == 3, "G5: generating after the fill phase inserts nothing");
+
+    for (RNN_Genome* g : fill) {
+        delete g;
+    }
+    delete examm;
+}
+
+// G7 and G2: torus distances and the widening mating pool, without genomes.
+static void test_lattice_and_mating_pool() {
+    Log::info("\n========== G7/G2: torus distances and mating pool ==========\n");
+    typedef SomSpeciationStrategy S;
+    check(S::lattice_manhattan(0, 2, 3, 3, true) == 1, "3x3 torus: (0,0)-(0,2) Manhattan is 1 (wraps)");
+    check(S::lattice_manhattan(0, 2, 3, 3, false) == 2, "3x3 bounded: (0,0)-(0,2) Manhattan is 2");
+    check(S::lattice_manhattan(0, 8, 3, 3, true) == 2, "3x3 torus: (0,0)-(2,2) Manhattan is 2");
+    check(S::lattice_manhattan(0, 8, 3, 3, false) == 4, "3x3 bounded: (0,0)-(2,2) Manhattan is 4");
+    check(std::fabs(S::lattice_euclidean(0, 8, 3, 3, true) - std::sqrt(2.0)) < 1e-12, "3x3 torus: (0,0)-(2,2) Euclidean is sqrt(2)");
+
+    vector<int32_t> sizes(16, 0);  // 4x4
+    int32_t used = 0;
+    sizes[1] = 2;
+    sizes[10] = 1;
+    vector<int32_t> pool = S::mating_pool_units(0, 1, sizes, 4, 4, true, &used);
+    check(pool == vector<int32_t>({1}) && used == 1, "radius 1 finds the occupied neighbour only");
+
+    sizes[1] = 0;
+    pool = S::mating_pool_units(0, 1, sizes, 4, 4, true, &used);
+    check(pool == vector<int32_t>({10}) && used == 4, "empty neighbourhood widens r until a unit is occupied (r = 4)");
+
+    sizes.assign(16, 0);
+    sizes[3] = 1;
+    pool = S::mating_pool_units(0, 1, sizes, 4, 4, true, &used);
+    check(pool == vector<int32_t>({3}) && used == 1, "torus: unit (0,3) is a radius-1 neighbour of (0,0)");
+    pool = S::mating_pool_units(0, 1, sizes, 4, 4, false, &used);
+    check(pool == vector<int32_t>({3}) && used == 3, "bounded grid: the same unit needs r = 3");
+
+    sizes.assign(16, 0);
+    sizes[0] = 5;
+    pool = S::mating_pool_units(0, 1, sizes, 4, 4, true, &used);
+    check(pool.empty() && used == -1, "the target unit itself is never in its own pool");
+
+    sizes.assign(16, 0);
+    sizes[1] = 1;
+    sizes[5] = 1;
+    sizes[10] = 1;
+    pool = S::mating_pool_units(0, 2, sizes, 4, 4, true, &used);
+    check(pool == vector<int32_t>({1, 5}) && used == 2, "radius 2 takes every occupied unit within 2, no further");
+}
+
+// G3, G3b, G3c: breeding from units that are not full, partners from the pool, realised rates.
+static void test_parent_selection(RNN_Genome* seed, SomPartnerRule rule, const string& label) {
+    Log::info("\n========== G3/G3c: parent selection, partner = %s ==========\n", label.c_str());
+    vector<string> types = {"simple"};
+    WeightRules* weight_rules = new WeightRules();
+    GenomeProperty* genome_property = new GenomeProperty();
+    genome_property->set_bp_iterations(1);
+
+    // 2x2 torus, niche size 20, so no unit fills up in this test; half the children are crossovers.
+    const int32_t niche_size = 20;
+    SomSpeciationStrategy* s =
+        new SomSpeciationStrategy(2, 2, niche_size, 0.5, 0.25, 0.25, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
+    s->set_parent_selection(1, rule, true);
+    EXAMM* examm = new EXAMM(
+        niche_size, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0,
+        0.0, 0
+    );
+    examm->set_possible_node_types(types);
+
+    minstd_rand0 generator(321);
+    uniform_real_distribution<double> rng_0_1(0.0, 1.0);
+    function<void(int32_t, RNN_Genome*)> mutate_fn = [examm](int32_t n, RNN_Genome* g) { examm->mutate(n, g); };
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover_fn = [examm](RNN_Genome* x, RNN_Genome* y) {
+        return examm->crossover(x, y);
+    };
+
+    vector<RNN_Genome*> fill;
+    for (int32_t i = 0; i < 4 * niche_size; i++) {
+        fill.push_back(s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn));
+    }
+
+    // Insert ("evaluate") fill children until two units are occupied, so the partner path runs.
+    auto count_occupied = [s]() {
+        int32_t n = 0;
+        for (int32_t u = 0; u < s->get_number_units(); u++) {
+            n += s->get_unit_size(u) > 0 ? 1 : 0;
+        }
+        return n;
+    };
+    // Fill children are one mutation from the seed and nearly identical in weight space, so with
+    // EXAMM's clock-seeded mutations they sometimes all map to one unit. Give alternate genomes
+    // opposite weights (+3 / -3) so the map separates them into different units.
+    int32_t inserted = 0;
+    while (inserted < (int32_t) fill.size() && (inserted < 8 || count_occupied() < 2) && inserted < niche_size) {
+        RNN_Genome* g = fill[inserted];
+        vector<double> weights(g->get_number_weights(), inserted % 2 == 0 ? 3.0 : -3.0);
+        g->set_weights(weights);
+        s->insert_genome(g);
+        inserted++;
+    }
+    int32_t occupied = count_occupied();
+    bool any_full = false;
+    for (int32_t u = 0; u < s->get_number_units(); u++) {
+        any_full = any_full || s->get_unit_size(u) >= niche_size;
+    }
+    Log::info("inserted %d, occupied units: %d, any unit full: %s\n", inserted, occupied, any_full ? "yes" : "no");
+    check(!any_full, "precondition: no unit is full");
+    check(occupied >= 2, "precondition: at least two units are occupied");
+
+    const int32_t children = 100;
+    for (int32_t i = 0; i < children; i++) {
+        RNN_Genome* g = s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+        delete g;
+    }
+    int32_t m = s->get_count_mutation(), ia = s->get_count_intra_crossover(), ie = s->get_count_inter_crossover();
+    Log::info(
+        "operators used: mutation %d, intra %d, inter %d, no-partner mutations %d, widened pools %d\n", m, ia, ie,
+        s->get_count_no_partner(), s->get_count_pool_widened()
+    );
+    check(m + ia + ie == children, "operator counts add up to the children generated after the fill phase");
+    check(ia + ie > 0, "G3c: crossover happens although no unit is full");
+    if (occupied >= 2) {
+        check(ie > 0, "G2: inter-unit crossover finds a partner in the mating pool");
+        check(s->get_count_no_partner() == 0, "with two or more occupied units a partner always exists");
+    } else {
+        check(ie == 0, "with one occupied unit there is no inter-unit partner");
+    }
+
+    string headers = s->get_strategy_information_headers();
+    string values = s->get_strategy_information_values();
+    check(headers.find("Inter_Crossovers") != string::npos, "strategy log has operator-count columns");
+    check(
+        std::count(headers.begin(), headers.end(), ',') == std::count(values.begin(), values.end(), ','),
+        "strategy log headers and values have the same number of columns"
+    );
+
+    for (RNN_Genome* g : fill) {
+        delete g;
+    }
+    delete examm;
+}
+
+// G9: a fixed N is split over the K units; the remainder goes to the first units.
+static void test_population_size(RNN_Genome* seed) {
+    Log::info("\n========== G9: fixed population size N ==========\n");
+    vector<string> types = {"simple"};
+    function<void(int32_t, RNN_Genome*)> no_mutate = [](int32_t, RNN_Genome*) {};
+
+    SomSpeciationStrategy* even = new SomSpeciationStrategy(2, 2, 99, 0.7, 0.2, 0.1, seed, 1, 0.1, 1.0, 0, 0, 50, types);
+    even->set_population_size(64);
+    even->initialize_population(no_mutate);
+    bool all16 = true;
+    for (int32_t u = 0; u < 4; u++) {
+        all16 = all16 && even->get_unit_capacity(u) == 16;
+    }
+    check(all16 && even->get_population_size() == 64, "N = 64, K = 4: every unit holds 16, overriding the niche size");
+
+    SomSpeciationStrategy* uneven = new SomSpeciationStrategy(3, 3, 99, 0.7, 0.2, 0.1, seed, 1, 0.1, 1.0, 0, 0, 50, types);
+    uneven->set_population_size(64);
+    uneven->initialize_population(no_mutate);
+    int32_t total = 0, sevens = 0, eights = 0;
+    for (int32_t u = 0; u < 9; u++) {
+        total += uneven->get_unit_capacity(u);
+        sevens += uneven->get_unit_capacity(u) == 7 ? 1 : 0;
+        eights += uneven->get_unit_capacity(u) == 8 ? 1 : 0;
+    }
+    check(total == 64 && eights == 1 && sevens == 8, "N = 64, K = 9: capacities 8 + 8 x 7 sum to exactly N");
+
+    SomSpeciationStrategy* cellular = new SomSpeciationStrategy(4, 4, 99, 0.7, 0.2, 0.1, seed, 1, 0.1, 1.0, 0, 0, 50, types);
+    cellular->set_population_size(16);
+    cellular->initialize_population(no_mutate);
+    bool all1 = true;
+    for (int32_t u = 0; u < 16; u++) {
+        all1 = all1 && cellular->get_unit_capacity(u) == 1;
+    }
+    check(all1, "K = N = 16: capacity 1 per unit");
+
+    SomSpeciationStrategy* legacy = new SomSpeciationStrategy(3, 3, 5, 0.7, 0.2, 0.1, seed, 1, 0.1, 1.0, 0, 0, 50, types);
+    legacy->initialize_population(no_mutate);
+    check(legacy->get_population_size() == 45 && legacy->get_unit_capacity(4) == 5, "without set_population_size, N = K x niche size");
+
+    delete even;
+    delete uneven;
+    delete cellular;
+    delete legacy;
+}
+
+// G12: with K = 1 the SOM chooses parents exactly like EXAMM's 1-island steady state once the
+// population is full, and its bookkeeping (encode, BMU, map update, compress) draws nothing from
+// the evolutionary random stream (D13). Operators are stubs that record which parents were used,
+// so the comparison does not depend on EXAMM's clock-seeded mutation randomness.
+static void test_k1_matches_steady_state(RNN_Genome* seed, EXAMM* examm) {
+    Log::info("\n========== G12: K = 1 SOM against 1-island steady state ==========\n");
+    vector<string> types = {"simple"};
+    const int32_t n = 8;
+    function<void(int32_t, RNN_Genome*)> no_mutate = [](int32_t, RNN_Genome*) {};
+
+    IslandSpeciationStrategy* steady = new IslandSpeciationStrategy(
+        1, n, 0.7, 0.3, 0.0, seed, "", "", 0, 1, 0, 0, false, false, false, "", 0, false, types, 0, 0.0, 0
+    );
+    steady->initialize_population(no_mutate);
+    SomSpeciationStrategy* som =
+        new SomSpeciationStrategy(1, 1, n, 0.7, 0.3, 0.0, seed, 1, 0.1, 1.0, 0.0, 0.0, /*compress*/ 3, types);
+    som->initialize_population(no_mutate);
+
+    // Distinct evaluated genomes, fed to both strategies in the same order.
+    vector<RNN_Genome*> pool;
+    for (int32_t i = 0; i < n + 40; i++) {
+        RNN_Genome* g = seed->copy();
+        examm->mutate(2, g);
+        g->set_generation_id(1000 + i);
+        g->set_group_id(0);
+        pool.push_back(g);
+    }
+    int32_t next = 0;
+    auto insert_next = [&]() {
+        RNN_Genome* a = pool[next]->copy();
+        RNN_Genome* b = pool[next]->copy();
+        som->insert_genome(a);
+        steady->insert_genome(b);
+        delete a;
+        delete b;
+        next++;
+    };
+
+    // SOM fill phase: N children from the seed (draws nothing from the evolution stream).
+    minstd_rand0 fill_generator(1);
+    uniform_real_distribution<double> fill_rng(0.0, 1.0);
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> no_crossover = [](RNN_Genome* x, RNN_Genome*) { return x->copy(); };
+    for (int32_t i = 0; i < n; i++) {
+        delete som->generate_genome(fill_rng, fill_generator, no_mutate, no_crossover);
+    }
+    while (next < (int32_t) pool.size() && som->get_unit_size(0) < n) {
+        insert_next();
+    }
+    check(som->get_unit_size(0) == n, "precondition: the single unit is full");
+
+    // Recording operators.
+    vector<string> log_som, log_steady;
+    auto recorder = [](vector<string>* log) {
+        return std::make_pair(
+            function<void(int32_t, RNN_Genome*)>([log](int32_t, RNN_Genome* g) {
+                log->push_back("m" + std::to_string(g->get_generation_id()));
+            }),
+            function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>([log](RNN_Genome* x, RNN_Genome* y) {
+                log->push_back("c" + std::to_string(x->get_generation_id()) + "," + std::to_string(y->get_generation_id()));
+                return x->copy();
+            })
+        );
+    };
+    auto rec_som = recorder(&log_som);
+    auto rec_steady = recorder(&log_steady);
+
+    minstd_rand0 generator_som(2026), generator_steady(2026);
+    uniform_real_distribution<double> rng_som(0.0, 1.0), rng_steady(0.0, 1.0);
+    const int32_t children = 200;
+    for (int32_t i = 0; i < children; i++) {
+        delete som->generate_genome(rng_som, generator_som, rec_som.first, rec_som.second);
+        delete steady->generate_genome(rng_steady, generator_steady, rec_steady.first, rec_steady.second);
+        if (i % 20 == 19 && next < (int32_t) pool.size()) {
+            insert_next();  // the SOM encodes, updates its map and compresses here
+        }
+    }
+
+    int32_t crossovers = 0;
+    for (const string& s : log_som) {
+        crossovers += s[0] == 'c' ? 1 : 0;
+    }
+    // The trace holds every operator call, including children both strategies discard and
+    // regenerate because their outputs are unreachable, so it can be longer than `children`.
+    Log::info(
+        "K = 1 trace: %d operator calls for %d children, %d crossovers, %d inserts after filling\n",
+        (int32_t) log_som.size(), children, crossovers, next - n
+    );
+    size_t first_diff = 0;
+    while (first_diff < log_som.size() && first_diff < log_steady.size() && log_som[first_diff] == log_steady[first_diff]) {
+        first_diff++;
+    }
+    if (log_som != log_steady) {
+        Log::error(
+            "first difference at child %zu: SOM %s, steady state %s\n", first_diff,
+            first_diff < log_som.size() ? log_som[first_diff].c_str() : "(none)",
+            first_diff < log_steady.size() ? log_steady[first_diff].c_str() : "(none)"
+        );
+    }
+    check(
+        (int32_t) log_som.size() >= children && crossovers > 0 && crossovers < (int32_t) log_som.size(),
+        "precondition: the trace mixes mutation and crossover"
+    );
+    check(log_som == log_steady, "G12: K = 1 SOM picks the same parents as 1-island steady state, draw for draw");
+
+    for (RNN_Genome* g : pool) {
+        delete g;
+    }
+    delete som;
+}
+
+int main(int argc, char** argv) {
+    vector<string> arguments = vector<string>(argv, argv + argc);
+    if (!argument_exists(arguments, "--std_message_level")) {
+        arguments.push_back("--std_message_level");
+        arguments.push_back("INFO");
+    }
+    if (!argument_exists(arguments, "--file_message_level")) {
+        arguments.push_back("--file_message_level");
+        arguments.push_back("INFO");
+    }
+    if (!argument_exists(arguments, "--output_directory")) {
+        arguments.push_back("--output_directory");
+        arguments.push_back("som_speciation_test_output");
+    }
+
+    Log::initialize(arguments);
+    Log::set_id("test_som_speciation");
+
+    WeightRules* weight_rules = new WeightRules();
+    GenomeProperty* genome_property = new GenomeProperty();
+    genome_property->set_bp_iterations(1);
+
+    vector<string> inputs = {"in1"};
+    vector<string> outputs = {"out1"};
+    RNN_Genome* seed = create_ff(inputs, 1, 2, outputs, 1, weight_rules);
+    seed->initialize_randomly();
+    seed->set_bp_iterations(1);
+
+    vector<string> possible_node_types = {"simple"};
+    SomSpeciationStrategy* strategy = new SomSpeciationStrategy(
+        /*grid_width*/ 3, /*grid_height*/ 3, /*max_niche_size*/ 3,
+        /*mutation_rate*/ 0.7, /*intra*/ 0.2, /*inter*/ 0.1, seed,
+        /*num_mutations*/ 1, /*learning_rate*/ 0.5, /*sigma*/ 1.5,
+        /*lr_decay*/ 0.0, /*sigma_decay*/ 0.0, /*compress_interval*/ 2, possible_node_types
+    );
+
+    EXAMM* examm = new EXAMM(
+        /*island_size*/ 3, /*number_islands*/ 9, /*max_genomes*/ 100, /*max_wallclock*/ 0, strategy, weight_rules,
+        genome_property, /*output_directory*/ "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0
+    );
+    examm->set_possible_node_types(possible_node_types);
+
+    check(strategy->get_generated_genomes() == 0, "starts with 0 generated genomes after EXAMM init");
+    check(strategy->get_evaluated_genomes() == 0, "starts with 0 evaluated genomes after EXAMM init");
+
+    RNN_Genome* g1 = seed->copy();
+    int32_t pos1 = strategy->insert_genome(g1);
+    check(strategy->get_evaluated_genomes() == 1, "evaluated count increments on insert");
+    check(strategy->get_global_best_genome() != NULL, "global best set after first insert");
+    check(pos1 == 0, "first insert is a new global best");
+    int32_t bmu1 = g1->get_group_id();
+    Log::info("First genome BMU niche = %d\n", bmu1);
+    check(bmu1 >= 0 && bmu1 < 9, "BMU niche id is in range");
+
+    RNN_Genome* g2 = g1->copy();
+    strategy->insert_genome(g2);
+    check(g2->get_group_id() == bmu1, "identical encoding maps to same BMU");
+    check(strategy->get_evaluated_genomes() == 2, "two genomes evaluated");
+
+    RNN_Genome* g3 = g1->copy();
+    examm->mutate(3, g3);
+    strategy->insert_genome(g3);
+    Log::info("Mutated genome BMU niche = %d (first was %d)\n", g3->get_group_id(), bmu1);
+    check(strategy->get_evaluated_genomes() == 3, "three genomes evaluated");
+    // compress_interval=2 fires at evaluated=2 during the second insert.
+
+    minstd_rand0 generator(42);
+    uniform_real_distribution<double> rng_0_1(0.0, 1.0);
+    function<void(int32_t, RNN_Genome*)> mutate_fn = [examm](int32_t n, RNN_Genome* g) { examm->mutate(n, g); };
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover_fn = [examm](RNN_Genome* a, RNN_Genome* b) {
+        return examm->crossover(a, b);
+    };
+
+    RNN_Genome* generated = strategy->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+    check(generated != NULL, "generate_genome returns a genome");
+    check(strategy->get_generated_genomes() >= 1, "generated count increments");
+    Log::info("Generated genome id=%d group=%d\n", generated->get_generation_id(), generated->get_group_id());
+    delete generated;
+
+    string headers = strategy->get_strategy_information_headers();
+    string values = strategy->get_strategy_information_values();
+    check(headers.find("Unit_0_best_fitness") != string::npos, "strategy headers include Unit_0");
+    check(!values.empty(), "strategy values non-empty");
+    check(headers.find("Unit_8_size") != string::npos, "strategy headers cover full 3x3 grid");
+
+    test_prototype_initialization(seed);
+    test_fill_and_round_robin(seed);
+    test_lattice_and_mating_pool();
+    test_parent_selection(seed, SOM_PARTNER_RANDOM, "random pool member");
+    test_parent_selection(seed, SOM_PARTNER_BEST, "best of a random pool unit");
+    test_population_size(seed);
+    test_k1_matches_steady_state(seed, examm);
+
+    delete g1;
+    delete g2;
+    delete g3;
+    // EXAMM deletes weight_rules and genome_property; strategy/seed intentionally retained by EXAMM lifetime.
+    delete examm;
+    delete seed;
+
+    Log::info("\n========== SUMMARY: %d passed, %d failed ==========\n", g_pass, g_fail);
+    Log::release_id("test_som_speciation");
+    return g_fail == 0 ? 0 : 1;
+}

@@ -384,6 +384,7 @@ class RNN_Genome {
     friend class EXAMM;
     friend class IslandSpeciationStrategy;
     friend class NeatSpeciationStrategy;
+    friend class SomSpeciationStrategy;
     friend class SomVectorSpace;
     friend class RecDepthFrequencyTable;
     friend class GenomeProperty;

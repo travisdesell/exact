@@ -85,4 +85,7 @@ target_link_libraries(test_multiply_gp_gradients examm_strategy exact_common exa
 add_executable(test_som_vectors test_som_vectors.cxx)
 target_link_libraries(test_som_vectors examm_strategy exact_common exact_time_series exact_weights examm_nn ${MYSQL_LIBRARIES} pthread)
 
+add_executable(test_som_speciation test_som_speciation.cxx)
+target_link_libraries(test_som_speciation examm_strategy exact_common exact_time_series exact_weights examm_nn ${MYSQL_LIBRARIES} pthread)
+
 

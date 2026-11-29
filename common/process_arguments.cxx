@@ -121,6 +121,9 @@ SpeciationStrategy* generate_speciation_strategy_from_arguments(
     } else if (is_neat_strategy(speciation_method)) {
         Log::info("Using Neat speciation strategy\n");
         speciation_strategy = generate_neat_speciation_strategy_from_arguments(arguments, seed_genome);
+    } else if (is_som_strategy(speciation_method)) {
+        Log::info("Using SOM speciation strategy\n");
+        speciation_strategy = generate_som_speciation_strategy_from_arguments(arguments, seed_genome);
     } else {
         Log::fatal("Wrong speciation strategy method %s\n", speciation_method.c_str());
         exit(1);
@@ -232,6 +235,100 @@ bool is_neat_strategy(string strategy_name) {
     } else {
         return false;
     }
+}
+
+bool is_som_strategy(string strategy_name) {
+    return strategy_name.compare("som") == 0;
+}
+
+SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
+    const vector<string>& arguments, RNN_Genome* seed_genome
+) {
+    int32_t som_width = 5;
+    get_argument(arguments, "--som_width", false, som_width);
+    int32_t som_height = 5;
+    get_argument(arguments, "--som_height", false, som_height);
+
+    // G9: --som_population_size N fixes the total population and gives each unit N/K, so the K
+    // ladder (H3) does not change N. Without it, N = K * niche size as before.
+    int32_t population_size = 0;
+    bool fixed_population = get_argument(arguments, "--som_population_size", false, population_size);
+    int32_t niche_size = 0;
+    if (fixed_population) {
+        int32_t k = som_width * som_height;
+        niche_size = k > 0 ? (population_size + k - 1) / k : 0;
+    } else if (!get_argument(arguments, "--som_niche_size", false, niche_size)) {
+        get_argument(arguments, "--island_size", true, niche_size);
+    }
+
+    int32_t num_mutations = 1;
+    get_argument(arguments, "--num_mutations", false, num_mutations);
+
+    double learning_rate = 0.5;
+    get_argument(arguments, "--som_learning_rate", false, learning_rate);
+    double neighborhood_radius = 2.0;
+    get_argument(arguments, "--som_sigma", false, neighborhood_radius);
+    double learning_rate_decay = 0.0;
+    get_argument(arguments, "--som_learning_rate_decay", false, learning_rate_decay);
+    double radius_decay = 0.0;
+    get_argument(arguments, "--som_sigma_decay", false, radius_decay);
+    int32_t compress_interval = 50;
+    get_argument(arguments, "--som_compress_interval", false, compress_interval);
+
+    // G3b: crossover is split by p_intra, the share of crossovers with both parents from the
+    // target unit (Research Plan D7: start at 0.75, sweep {0.5, 0.75, 1.0}).
+    double mutation_rate = 0.70;
+    double p_intra = 0.75;
+    get_argument(arguments, "--som_p_intra", false, p_intra);
+    if (p_intra < 0.0 || p_intra > 1.0) {
+        Log::fatal("--som_p_intra must be in [0, 1] (got %f)\n", p_intra);
+        exit(1);
+    }
+    if (som_width * som_height == 1) {
+        p_intra = 1.0;  // one unit: every crossover is intra
+    }
+    double intra_rate = (1.0 - mutation_rate) * p_intra;
+    double inter_rate = (1.0 - mutation_rate) * (1.0 - p_intra);
+
+    vector<string> possible_node_types;
+    get_argument_vector(arguments, "--possible_node_types", false, possible_node_types);
+
+    SomSpeciationStrategy* strategy = new SomSpeciationStrategy(
+        som_width, som_height, niche_size, mutation_rate, intra_rate, inter_rate, seed_genome, num_mutations,
+        learning_rate, neighborhood_radius, learning_rate_decay, radius_decay, compress_interval, possible_node_types
+    );
+
+    if (fixed_population) {
+        strategy->set_population_size(population_size);
+    }
+
+    double node_block_weight = 1.0;
+    get_argument(arguments, "--som_node_block_weight", false, node_block_weight);
+    strategy->set_node_block_weight(node_block_weight);
+
+    // Prototype init: seed encoding + U(-noise, noise) from a SOM-only stream (G6, D13).
+    double init_noise = 0.1;
+    get_argument(arguments, "--som_init_noise", false, init_noise);
+    int32_t som_seed = 7;
+    get_argument(arguments, "--som_seed", false, som_seed);
+    strategy->set_prototype_initialization(init_noise, (uint32_t) som_seed);
+
+    // Parent selection (G2, G3, D2): mating radius r, partner rule, torus or bounded grid.
+    int32_t mating_radius = 1;
+    get_argument(arguments, "--som_mating_radius", false, mating_radius);
+    string partner = "random";
+    get_argument(arguments, "--som_partner", false, partner);
+    SomPartnerRule partner_rule = SOM_PARTNER_RANDOM;
+    if (partner.compare("best") == 0) {
+        partner_rule = SOM_PARTNER_BEST;
+    } else if (partner.compare("random") != 0) {
+        Log::fatal("--som_partner must be 'random' or 'best' (got %s)\n", partner.c_str());
+        exit(1);
+    }
+    bool wraparound = !argument_exists(arguments, "--som_no_wraparound");
+    strategy->set_parent_selection(mating_radius, partner_rule, wraparound);
+
+    return strategy;
 }
 
 void write_time_series_to_file(const vector<string>& arguments, TimeSeriesSets* time_series_sets) {

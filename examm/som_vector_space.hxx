@@ -39,6 +39,8 @@ class SomVectorSpace {
     size_t node_vector_size;
     size_t edge_vector_size;
 
+    double node_block_weight;  // mu: weight of the node block against the edge block
+
     void recompute_sizes();
     size_t node_offset(int32_t catalog_index) const;
     size_t edge_offset(int32_t catalog_index) const;
@@ -72,14 +74,38 @@ class SomVectorSpace {
     bool compress(const vector<RNN_Genome*>& genomes, vector<SomUnit>& units);
 
     /**
-     * distance(node_a, node_b) + distance(edge_a, edge_b) using Euclidean L2.
+     * mu * node_block_distance(node_a, node_b) + euclidean(edge_a, edge_b), where mu is
+     * node_block_weight (default 1.0) and the node block is normalised by the catalog's
+     * per-node weight counts. Prototypes and encodings stay raw; only distance normalises.
      */
-    static double distance(
+    double distance(
         const vector<double>& node_a, const vector<double>& edge_a, const vector<double>& node_b,
         const vector<double>& edge_b
+    ) const;
+
+    double distance(const SomUnit& unit, const vector<double>& genome_node, const vector<double>& genome_edge) const;
+
+    /**
+     * Node-block distance under this catalog's layout (see the static overload).
+     */
+    double node_block_distance(const vector<double>& node_a, const vector<double>& node_b) const;
+
+    /**
+     * sqrt( sum over nodes i of (sum of squared differences over node i's weights) / weight_count_i ).
+     * A 10-weight gated node and a 1-weight simple node with the same per-weight difference
+     * contribute equally. Entries past the end of the layout (or of the shorter vector) are
+     * compared against zeros, unnormalised, matching euclidean().
+     */
+    static double node_block_distance(
+        const vector<double>& node_a, const vector<double>& node_b, const vector<int32_t>& node_weight_counts
     );
 
-    static double distance(const SomUnit& unit, const vector<double>& genome_node, const vector<double>& genome_edge);
+    /**
+     * Weight mu on the node block relative to the edge block. Default 1.0; tune from the
+     * node/edge distance components logged on insert.
+     */
+    void set_node_block_weight(double mu);
+    double get_node_block_weight() const;
 
     static double euclidean(const vector<double>& a, const vector<double>& b);
 };
