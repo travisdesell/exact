@@ -22,8 +22,42 @@ using std::uniform_real_distribution;
 #include "rnn/rnn_genome.hxx"
 #include "weights/weight_rules.hxx"
 
+#include <fstream>
+#include <sstream>
+
 static int32_t g_pass = 0;
 static int32_t g_fail = 0;
+
+// Sets fitness without training (friend of RNN_Genome), so units fill and evict in tests. The
+// current weights become the "best" ones, as after training (Island loads them for a new best).
+struct SomGenomeTestAccess {
+    static void set_fitness(RNN_Genome* g, double fitness) {
+        g->best_validation_mse = fitness;
+        g->best_validation_mae = fitness;
+        vector<double> weights;
+        g->get_weights(weights);
+        g->set_best_parameters(weights);
+    }
+};
+
+static vector<vector<string>> read_csv(const string& path) {
+    vector<vector<string>> rows;
+    std::ifstream in(path);
+    string line;
+    while (std::getline(in, line)) {
+        vector<string> row;
+        std::stringstream ss(line);
+        string cell;
+        while (std::getline(ss, cell, ',')) {
+            row.push_back(cell);
+        }
+        if (!line.empty() && line.back() == ',') {
+            row.push_back("");
+        }
+        rows.push_back(row);
+    }
+    return rows;
+}
 
 static void check(bool condition, const string& label) {
     if (condition) {
@@ -494,6 +528,249 @@ static void test_k1_matches_steady_state(RNN_Genome* seed, EXAMM* examm) {
     delete som;
 }
 
+// G13-G15: the per-genome log, the map health log and the overhead timers agree with the
+// strategy's own counters.
+static void test_logging(RNN_Genome* seed, const string& output_directory) {
+    Log::info("\n========== G13-G15: genome log, map health log, overhead ==========\n");
+    vector<string> types = {"simple"};
+    WeightRules* weight_rules = new WeightRules();
+    GenomeProperty* genome_property = new GenomeProperty();
+    genome_property->set_bp_iterations(1);
+
+    // 2x2 torus, 3 genomes per unit so units fill and evict; a health row every 5 inserts.
+    const int32_t capacity = 3, interval = 5, total = 60;
+    SomSpeciationStrategy* s =
+        new SomSpeciationStrategy(2, 2, capacity, 0.5, 0.25, 0.25, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
+    s->set_parent_selection(1, SOM_PARTNER_RANDOM, true);
+    s->set_health_interval(interval);
+    string dir = output_directory + "/som_logging_test";
+    s->set_log_directory(dir);
+    EXAMM* examm = new EXAMM(
+        capacity, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0,
+        0.0, 0
+    );
+    examm->set_possible_node_types(types);
+
+    minstd_rand0 generator(321);
+    uniform_real_distribution<double> rng_0_1(0.0, 1.0);
+    function<void(int32_t, RNN_Genome*)> mutate_fn = [examm](int32_t n, RNN_Genome* g) { examm->mutate(n, g); };
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover_fn = [examm](RNN_Genome* x, RNN_Genome* y) {
+        return examm->crossover(x, y);
+    };
+
+    // Each child is "evaluated" at once: random fitness, and weights near +3, -3, -3 in turn so
+    // at least two units are used (fill children are otherwise nearly identical). The period of
+    // 3 is out of step with the round robin over two units, so some children land in a unit
+    // other than the one they were bred for (migrations).
+    minstd_rand0 eval_generator(99);
+    uniform_real_distribution<double> unit(0.0, 1.0);
+    int32_t fill_children = 0;
+    for (int32_t i = 0; i < total; i++) {
+        RNN_Genome* g = s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+        if (g->get_group_id() < 0) {
+            fill_children++;
+        }
+        vector<double> weights(g->get_number_weights());
+        for (double& w : weights) {
+            w = (i % 3 == 0 ? 3.0 : -3.0) + 0.1 * unit(eval_generator);
+        }
+        g->set_weights(weights);
+        SomGenomeTestAccess::set_fitness(g, 1.0 + unit(eval_generator));
+        s->insert_genome(g);
+        delete g;
+    }
+
+    // ---- genome log ----
+    vector<vector<string>> rows = read_csv(dir + "/som_genome_log.csv");
+    check(rows.size() == (size_t) total + 1, "G13: genome log has a header and one row per insert");
+    if (rows.size() != (size_t) total + 1) {
+        delete examm;
+        return;
+    }
+    vector<string> header = rows[0];
+    auto col = [&header](const string& name) {
+        return (int32_t) (std::find(header.begin(), header.end(), name) - header.begin());
+    };
+    bool widths_match = true, sequential = true, kept_consistent = true, reasons_valid = true;
+    bool migration_consistent = true, partners_consistent = true, parents_consistent = true;
+    bool fill_targets = true, timings_valid = true;
+    int32_t n_fill = 0, n_mutation = 0, n_no_partner = 0, n_intra = 0, n_inter = 0;
+    int32_t n_evicted = 0, n_rejected = 0, n_migrated = 0;
+    for (size_t r = 1; r < rows.size(); r++) {
+        const vector<string>& row = rows[r];
+        if (row.size() != header.size()) {
+            widths_match = false;
+            continue;
+        }
+        sequential = sequential && std::stoi(row[col("Evaluated")]) == (int32_t) r;
+        string op = row[col("Operator")];
+        int32_t target = std::stoi(row[col("Target_Unit")]);
+        int32_t partner = std::stoi(row[col("Partner_Unit")]);
+        int32_t bmu = std::stoi(row[col("BMU")]);
+        int32_t position = std::stoi(row[col("Unit_Position")]);
+        int32_t kept = std::stoi(row[col("Kept")]);
+        int32_t migrated = std::stoi(row[col("Migrated")]);
+        string reason = row[col("Reason")];
+        string parents = row[col("Parent_IDs")];
+        int32_t n_parents = parents.empty() ? 0 : 1 + (int32_t) std::count(parents.begin(), parents.end(), ';');
+
+        n_fill += op == "fill";
+        n_mutation += op == "mutation";
+        n_no_partner += op == "no_partner_mutation";
+        n_intra += op == "intra_crossover";
+        n_inter += op == "inter_crossover";
+
+        kept_consistent = kept_consistent && (kept == 1) == (position >= 0);
+        if (kept == 1) {
+            reasons_valid = reasons_valid &&
+                            (reason == "kept" || reason == "kept_evicted" || reason == "kept_replaced_duplicate");
+        } else {
+            reasons_valid = reasons_valid && (reason == "rejected_worse" || reason == "rejected_duplicate");
+            n_rejected++;
+        }
+        n_evicted += reason == "kept_evicted";
+        n_migrated += migrated;
+        migration_consistent = migration_consistent && (migrated == 1) == (target >= 0 && target != bmu);
+        if (op == "inter_crossover") {
+            partners_consistent = partners_consistent && partner >= 0 && partner != target;
+        } else {
+            partners_consistent = partners_consistent && partner == -1;
+        }
+        if (op == "mutation" || op == "no_partner_mutation") {
+            parents_consistent = parents_consistent && n_parents == 1;
+        } else if (op == "intra_crossover" || op == "inter_crossover") {
+            parents_consistent = parents_consistent && n_parents == 2;
+        }
+        if (op == "fill") {
+            fill_targets = fill_targets && target == -1;
+        }
+        timings_valid = timings_valid && std::stol(row[col("SOM_Insert_Us")]) >= 0 &&
+                        std::stol(row[col("Wall_Ms")]) >= 0;
+    }
+    Log::info(
+        "genome log: fill %d, mutation %d, no-partner %d, intra %d, inter %d; evicted %d, rejected %d, "
+        "migrated %d\n",
+        n_fill, n_mutation, n_no_partner, n_intra, n_inter, n_evicted, n_rejected, n_migrated
+    );
+    string documented = SomSpeciationStrategy::genome_log_header();
+    check(
+        header.size() == (size_t) std::count(documented.begin(), documented.end(), ',') + 1,
+        "G13: genome log header is the documented one"
+    );
+    check(widths_match, "G13: every genome log row has as many columns as the header");
+    check(sequential, "G13: Evaluated counts 1, 2, 3, ...");
+    check(n_fill == fill_children, "G13: fill rows match the fill children");
+    check(n_mutation + n_no_partner == s->get_count_mutation(), "G13: mutation rows match the mutation counter");
+    check(n_no_partner == s->get_count_no_partner(), "G13: no-partner rows match their counter");
+    check(n_intra == s->get_count_intra_crossover(), "G13: intra rows match the intra counter");
+    check(n_inter == s->get_count_inter_crossover(), "G13: inter rows match the inter counter");
+    check(fill_targets, "G13: fill children have no target unit");
+    check(partners_consistent, "G13: only inter crossovers name a partner unit, never the target itself");
+    check(parents_consistent, "G13: mutations have one parent id, crossovers two");
+    check(kept_consistent, "G13: Kept is 1 exactly when the unit position is >= 0");
+    check(reasons_valid, "G13: every row has a valid kept or rejected reason");
+    check(n_evicted > 0, "precondition: some inserts evicted a genome");
+    check(n_evicted == s->get_total_evictions(), "G13: evicted rows match the eviction counter");
+    check(n_rejected == s->get_total_rejected(), "G13: rejected rows match the rejection counter");
+    check(n_migrated > 0, "precondition: some children landed outside the unit they were bred for");
+    check(migration_consistent, "G13: Migrated is 1 exactly when the BMU differs from the target unit");
+    check(n_migrated == s->get_total_migrations(), "G13: migrated rows match the migration counter");
+    check(timings_valid, "G15: per-insert SOM time and wall time are logged");
+
+    // ---- map health log ----
+    vector<vector<string>> map_rows = read_csv(dir + "/som_map_log.csv");
+    check(map_rows.size() == (size_t) (total / interval) + 1, "G14: one map health row every 5 inserts");
+    vector<string> map_header = map_rows.empty() ? vector<string>() : map_rows[0];
+    auto mcol = [&map_header](const string& name) {
+        return (int32_t) (std::find(map_header.begin(), map_header.end(), name) - map_header.begin());
+    };
+    bool map_widths = true, map_ranges = true, map_windows = true;
+    int32_t sum_migrations = 0, sum_evictions = 0, sum_rejected = 0;
+    for (size_t r = 1; r < map_rows.size(); r++) {
+        const vector<string>& row = map_rows[r];
+        if (row.size() != map_header.size()) {
+            map_widths = false;
+            continue;
+        }
+        int32_t living = std::stoi(row[mcol("Living")]);
+        int32_t occupied = std::stoi(row[mcol("Occupied_Units")]);
+        double share = std::stod(row[mcol("Max_Unit_Share")]);
+        double qe = std::stod(row[mcol("Quantisation_Error")]);
+        double te = std::stod(row[mcol("Topographic_Error")]);
+        double misfiled = std::stod(row[mcol("Misfiled_Share")]);
+        double som_share = std::stod(row[mcol("SOM_Share_Of_Wall")]);
+        map_ranges = map_ranges && living >= 1 && living <= 4 * capacity && occupied >= 1 && occupied <= 4 &&
+                     share > 0.0 && share <= 1.0 && qe >= 0.0 && te >= 0.0 && te <= 1.0 && misfiled >= 0.0 &&
+                     misfiled <= 1.0 && som_share >= 0.0 && som_share <= 1.0;
+        map_windows = map_windows && std::stoi(row[mcol("Evaluated")]) == (int32_t) r * interval &&
+                      std::stoi(row[mcol("Window_Inserts")]) == interval;
+        sum_migrations += std::stoi(row[mcol("Window_Migrations")]);
+        sum_evictions += std::stoi(row[mcol("Window_Evictions")]);
+        sum_rejected += std::stoi(row[mcol("Window_Rejected")]);
+    }
+    check(map_widths, "G14: every map row has as many columns as the header");
+    check(map_ranges, "G14: living, occupancy, shares and errors are in range");
+    check(map_windows, "G14: rows fall every 5 inserts and each window holds 5 inserts");
+    check(
+        sum_migrations == s->get_total_migrations() && sum_evictions == s->get_total_evictions() &&
+            sum_rejected == s->get_total_rejected(),
+        "G14: window counts add up to the run totals"
+    );
+
+    SomMapHealth now = s->compute_map_health();
+    int32_t living = 0;
+    for (int32_t u = 0; u < s->get_number_units(); u++) {
+        living += s->get_unit_size(u);
+    }
+    check(now.living == living, "G14: map health counts the living genomes");
+    if (map_rows.size() > 1 && map_rows.back().size() == map_header.size()) {
+        check(
+            std::stoi(map_rows.back()[mcol("Living")]) == now.living &&
+                std::fabs(std::stod(map_rows.back()[mcol("Quantisation_Error")]) - now.quantisation_error) <
+                    1e-4 * (1.0 + now.quantisation_error),
+            "G14: the last row matches the map as it is now (nothing inserted since)"
+        );
+    }
+
+    check(s->get_som_insert_seconds() > 0.0, "G15: SOM insert time is measured");
+    check(s->get_som_select_seconds() > 0.0, "G15: SOM selection time is measured");
+    check(s->get_som_health_seconds() > 0.0, "G15: map health time is measured");
+
+    delete examm;
+}
+
+// G14 on a one-unit map: everything maps to the one unit, so nothing is misfiled, the
+// largest unit holds everyone and there is no second BMU to be far away.
+static void test_map_health_single_unit(RNN_Genome* seed) {
+    Log::info("\n========== G14: map health with K = 1 ==========\n");
+    vector<string> types = {"simple"};
+    SomSpeciationStrategy* s =
+        new SomSpeciationStrategy(1, 1, 5, 0.7, 0.3, 0.0, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
+    function<void(int32_t, RNN_Genome*)> no_mutate = [](int32_t, RNN_Genome*) {};
+    s->initialize_population(no_mutate);
+    SomMapHealth empty = s->compute_map_health();
+    check(empty.living == 0 && empty.occupied_units == 0, "G14: an empty map has no living genomes");
+    for (int32_t i = 0; i < 3; i++) {
+        RNN_Genome* g = seed->copy();
+        vector<double> weights(g->get_number_weights(), 0.5 * (i + 1));
+        g->set_weights(weights);
+        g->set_generation_id(100 + i);
+        SomGenomeTestAccess::set_fitness(g, 1.0 + i);
+        s->insert_genome(g);
+        delete g;
+    }
+    // Same structure, so the island keeps only the best of these as a duplicate; count what lives.
+    SomMapHealth h = s->compute_map_health();
+    check(
+        h.living == s->get_unit_size(0) && h.living >= 1 && h.occupied_units == 1,
+        "G14: K = 1 counts the living genomes, all in one unit"
+    );
+    check(h.max_unit_share == 1.0, "G14: K = 1 largest unit share is 1");
+    check(h.topographic_error == 0.0 && h.misfiled_share == 0.0, "G14: K = 1 has no topographic or filing error");
+    check(h.quantisation_error > 0.0, "G14: different genomes leave a positive quantisation error");
+    delete s;
+}
+
 int main(int argc, char** argv) {
     vector<string> arguments = vector<string>(argv, argv + argc);
     if (!argument_exists(arguments, "--std_message_level")) {
@@ -586,6 +863,10 @@ int main(int argc, char** argv) {
     test_parent_selection(seed, SOM_PARTNER_BEST, "best of a random pool unit");
     test_population_size(seed);
     test_k1_matches_steady_state(seed, examm);
+    string test_output_directory;
+    get_argument(arguments, "--output_directory", true, test_output_directory);
+    test_logging(seed, test_output_directory);
+    test_map_health_single_unit(seed);
 
     delete g1;
     delete g2;

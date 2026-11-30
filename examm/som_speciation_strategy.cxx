@@ -6,10 +6,17 @@
 using std::ostringstream;
 using std::to_string;
 
+#include "common/files.hxx"
 #include "common/log.hxx"
 #include "rnn/rnn_node_interface.hxx"
 
 namespace {
+
+typedef std::chrono::steady_clock som_clock;
+
+double seconds_since(som_clock::time_point start) {
+    return std::chrono::duration<double>(som_clock::now() - start).count();
+}
 
 const vector<string> size_metric_keys = {
     "Total_Nodes",
@@ -108,6 +115,22 @@ SomSpeciationStrategy::SomSpeciationStrategy(
       count_inter_crossover(0),
       count_no_partner(0),
       count_pool_widened(0),
+      genome_log(NULL),
+      map_log(NULL),
+      health_interval(100),
+      total_migrations(0),
+      total_evictions(0),
+      total_rejected(0),
+      window_inserts(0),
+      window_migrations(0),
+      window_evictions(0),
+      window_rejected(0),
+      window_node_distance(0.0),
+      window_edge_distance(0.0),
+      start_time(std::chrono::steady_clock::now()),
+      som_insert_seconds(0.0),
+      som_select_seconds(0.0),
+      som_health_seconds(0.0),
       seed_genome(_seed_genome),
       global_best_genome(NULL),
       possible_node_types(_possible_node_types) {
@@ -136,6 +159,104 @@ SomSpeciationStrategy::SomSpeciationStrategy(
         "Speciation method is: SOM (%dx%d grid, niche size %d, alpha=%f, sigma=%f)\n", grid_width, grid_height,
         max_niche_size, learning_rate, neighborhood_radius
     );
+}
+
+SomSpeciationStrategy::~SomSpeciationStrategy() {
+    if (genome_log != NULL) {
+        genome_log->close();
+        delete genome_log;
+    }
+    if (map_log != NULL) {
+        map_log->close();
+        delete map_log;
+    }
+}
+
+const char* SomSpeciationStrategy::operator_name(SomOperator op) {
+    switch (op) {
+        case SOM_OP_FILL:
+            return "fill";
+        case SOM_OP_MUTATION:
+            return "mutation";
+        case SOM_OP_INTRA:
+            return "intra_crossover";
+        case SOM_OP_INTER:
+            return "inter_crossover";
+        case SOM_OP_NO_PARTNER:
+            return "no_partner_mutation";
+        default:
+            return "unknown";
+    }
+}
+
+string SomSpeciationStrategy::genome_log_header() {
+    return "Evaluated,Generation_ID,Parent_IDs,Operator,Generated_By,Target_Unit,Partner_Unit,BMU,BMU_Row,BMU_Col,"
+           "Migrated,Node_Distance,Edge_Distance,Distance,Eval_Ms,BP_Epochs,Fitness,Enabled_Nodes,Enabled_Edges,"
+           "Enabled_Rec_Edges,Weights,Unit_Position,Kept,Reason,Removed_Generation_ID,New_Global_Best,Wall_Ms,"
+           "SOM_Insert_Us";
+}
+
+string SomSpeciationStrategy::map_log_header() {
+    return "Evaluated,Wall_Seconds,Living,Occupied_Units,Max_Unit_Share,Quantisation_Error,Topographic_Error,"
+           "Misfiled_Share,Window_Inserts,Window_Migrations,Window_Evictions,Window_Rejected,"
+           "Mean_Node_Distance,Mean_Edge_Distance,Node_Block_Weight,Node_Vector_Size,Edge_Vector_Size,Alpha,Sigma,"
+           "SOM_Insert_Seconds,SOM_Select_Seconds,SOM_Health_Seconds,SOM_Share_Of_Wall";
+}
+
+void SomSpeciationStrategy::set_log_directory(const string& dir) {
+    if (dir.empty()) {
+        return;
+    }
+    mkpath(dir.c_str(), 0777);
+    if (genome_log == NULL) {
+        genome_log = new ofstream(dir + "/som_genome_log.csv");
+        if (!genome_log->is_open()) {
+            Log::error("SOM: could not open %s/som_genome_log.csv\n", dir.c_str());
+            delete genome_log;
+            genome_log = NULL;
+        } else {
+            (*genome_log) << genome_log_header() << std::endl;
+        }
+    }
+    if (map_log == NULL) {
+        map_log = new ofstream(dir + "/som_map_log.csv");
+        if (!map_log->is_open()) {
+            Log::error("SOM: could not open %s/som_map_log.csv\n", dir.c_str());
+            delete map_log;
+            map_log = NULL;
+        } else {
+            (*map_log) << map_log_header() << std::endl;
+        }
+    }
+    Log::info("SOM logs in %s (map health every %d inserts)\n", dir.c_str(), health_interval);
+}
+
+void SomSpeciationStrategy::set_health_interval(int32_t interval) {
+    health_interval = std::max(0, interval);
+}
+
+int32_t SomSpeciationStrategy::get_total_migrations() const {
+    return total_migrations;
+}
+
+int32_t SomSpeciationStrategy::get_total_evictions() const {
+    return total_evictions;
+}
+
+int32_t SomSpeciationStrategy::get_total_rejected() const {
+    return total_rejected;
+}
+
+double SomSpeciationStrategy::get_som_insert_seconds() const {
+    return som_insert_seconds;
+}
+
+double SomSpeciationStrategy::get_som_select_seconds() const {
+    return som_select_seconds;
+}
+
+double SomSpeciationStrategy::get_som_health_seconds() const {
+    return som_health_seconds;
 }
 
 int32_t SomSpeciationStrategy::row_of(int32_t index) const {
@@ -272,6 +393,7 @@ void SomSpeciationStrategy::initialize_population(function<void(int32_t, RNN_Gen
         }
     }
     population_initialized = true;
+    start_time = som_clock::now();  // wall clock for the logs starts with the run
 
     Log::info(
         "SOM population initialized: %d niches, node_vector_size=%zu edge_vector_size=%zu, prototypes = seed "
@@ -408,20 +530,26 @@ int32_t SomSpeciationStrategy::find_bmu(const vector<double>& node_vector, const
     return bmu;
 }
 
-void SomSpeciationStrategy::update_neighborhood(
-    int32_t bmu, const vector<double>& node_vector, const vector<double>& edge_vector
-) {
-    double alpha = learning_rate;
+double SomSpeciationStrategy::current_alpha() const {
     if (learning_rate_decay > 0.0) {
-        alpha = learning_rate * std::exp(-(double) evaluated_genomes * learning_rate_decay);
+        return learning_rate * std::exp(-(double) evaluated_genomes * learning_rate_decay);
     }
+    return learning_rate;
+}
+
+double SomSpeciationStrategy::current_sigma() const {
     double sigma = neighborhood_radius;
     if (radius_decay > 0.0) {
         sigma = neighborhood_radius * std::exp(-(double) evaluated_genomes * radius_decay);
     }
-    if (sigma < 1e-8) {
-        sigma = 1e-8;
-    }
+    return std::max(sigma, 1e-8);
+}
+
+void SomSpeciationStrategy::update_neighborhood(
+    int32_t bmu, const vector<double>& node_vector, const vector<double>& edge_vector
+) {
+    double alpha = current_alpha();
+    double sigma = current_sigma();
 
     for (int32_t i = 0; i < number_units; i++) {
         double d = grid_distance(bmu, i);
@@ -463,11 +591,97 @@ void SomSpeciationStrategy::maybe_compress() {
     }
     bool removed = vector_space.compress(living, units);
     if (removed) {
-        Log::info(
+        Log::debug(
             "SOM catalog compressed at evaluated=%d (node_size=%zu edge_size=%zu)\n", evaluated_genomes,
             vector_space.get_node_vector_size(), vector_space.get_edge_vector_size()
         );
     }
+}
+
+SomMapHealth SomSpeciationStrategy::compute_map_health() const {
+    SomMapHealth health = {0, 0, 0.0, 0.0, 0.0, 0.0};
+    int32_t largest = 0;
+    for (int32_t u = 0; u < number_units; u++) {
+        int32_t size = niches[u]->size();
+        health.living += size;
+        if (size > 0) {
+            health.occupied_units++;
+        }
+        largest = std::max(largest, size);
+    }
+    if (health.living == 0) {
+        return health;
+    }
+    health.max_unit_share = (double) largest / health.living;
+
+    int32_t topographic_errors = 0;
+    int32_t misfiled = 0;
+    vector<double> node_vector, edge_vector;
+    for (int32_t u = 0; u < number_units; u++) {
+        for (RNN_Genome* g : niches[u]->get_genomes()) {
+            vector_space.encode_genome(g, node_vector, edge_vector);
+            int32_t first = -1, second = -1;
+            double first_distance = 0.0, second_distance = 0.0;
+            for (int32_t i = 0; i < number_units; i++) {
+                double d = vector_space.distance(units[i], node_vector, edge_vector);
+                if (first < 0 || d < first_distance) {
+                    second = first;
+                    second_distance = first_distance;
+                    first = i;
+                    first_distance = d;
+                } else if (second < 0 || d < second_distance) {
+                    second = i;
+                    second_distance = d;
+                }
+            }
+            health.quantisation_error += first_distance;
+            // Neighbours share an edge of the lattice (Manhattan 1), the same metric as the mating radius.
+            if (second >= 0 && lattice_manhattan(first, second, grid_width, grid_height, wraparound) > 1) {
+                topographic_errors++;
+            }
+            if (first != u) {
+                misfiled++;
+            }
+        }
+    }
+    health.quantisation_error /= health.living;
+    health.topographic_error = (double) topographic_errors / health.living;
+    health.misfiled_share = (double) misfiled / health.living;
+    return health;
+}
+
+void SomSpeciationStrategy::write_map_health() {
+    som_clock::time_point started = som_clock::now();
+    SomMapHealth health = compute_map_health();
+    som_health_seconds += seconds_since(started);
+
+    double wall = seconds_since(start_time);
+    double som_seconds = som_insert_seconds + som_select_seconds + som_health_seconds;
+    double mean_node = window_inserts > 0 ? window_node_distance / window_inserts : 0.0;
+    double mean_edge = window_inserts > 0 ? window_edge_distance / window_inserts : 0.0;
+
+    (*map_log) << evaluated_genomes << "," << wall << "," << health.living << "," << health.occupied_units << ","
+               << health.max_unit_share << "," << health.quantisation_error << "," << health.topographic_error << ","
+               << health.misfiled_share << "," << window_inserts << "," << window_migrations << ","
+               << window_evictions << "," << window_rejected << "," << mean_node << "," << mean_edge << ","
+               << vector_space.get_node_block_weight() << "," << vector_space.get_node_vector_size() << ","
+               << vector_space.get_edge_vector_size() << "," << current_alpha() << "," << current_sigma() << ","
+               << som_insert_seconds << "," << som_select_seconds << "," << som_health_seconds << ","
+               << (wall > 0.0 ? som_seconds / wall : 0.0) << std::endl;
+
+    Log::info(
+        "SOM map at %d inserts: %d of %d units occupied, largest unit %.0f%% of %d genomes, QE=%f TE=%f, "
+        "SOM time %.1f%% of wall\n",
+        evaluated_genomes, health.occupied_units, number_units, 100.0 * health.max_unit_share, health.living,
+        health.quantisation_error, health.topographic_error, wall > 0.0 ? 100.0 * som_seconds / wall : 0.0
+    );
+
+    window_inserts = 0;
+    window_migrations = 0;
+    window_evictions = 0;
+    window_rejected = 0;
+    window_node_distance = 0.0;
+    window_edge_distance = 0.0;
 }
 
 int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
@@ -483,9 +697,19 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
 
     evaluated_genomes++;
 
+    // How the genome was bred. Its group id still holds the unit it was bred for.
+    SomGenerationRecord record = {SOM_OP_UNKNOWN, genome->get_group_id(), -1};
+    auto found = pending.find(genome->get_generation_id());
+    if (found != pending.end()) {
+        record = found->second;
+        pending.erase(found);
+    }
+
+    // G15: the SOM's own work on insert (catalogue, encode, BMU, update; compress below).
+    som_clock::time_point som_started = som_clock::now();
     bool grew = vector_space.expand_from_genome(genome, units);
     if (grew) {
-        Log::info(
+        Log::debug(
             "SOM catalog grew on insert (node_size=%zu edge_size=%zu)\n", vector_space.get_node_vector_size(),
             vector_space.get_edge_vector_size()
         );
@@ -495,23 +719,106 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
     vector_space.encode_genome(genome, node_vector, edge_vector);
 
     int32_t bmu = find_bmu(node_vector, edge_vector);
-    // Log both blocks separately so the node-block weight mu can be chosen from runs.
+    // Both blocks separately, so the node-block weight mu can be chosen from runs.
     double bmu_node_distance = vector_space.node_block_distance(units[bmu].node_vector, node_vector);
     double bmu_edge_distance = SomVectorSpace::euclidean(units[bmu].edge_vector, edge_vector);
     double bmu_distance = vector_space.get_node_block_weight() * bmu_node_distance + bmu_edge_distance;
-    Log::info(
+
+    update_neighborhood(bmu, node_vector, edge_vector);
+    double insert_seconds = seconds_since(som_started);
+
+    // G16: per-insert lines are debug only; the genome log replaces them.
+    Log::debug(
         "SOM insert: BMU=%d (row=%d col=%d) distance=%f (node=%f edge=%f mu=%f) fitness=%f\n", bmu, row_of(bmu),
         col_of(bmu), bmu_distance, bmu_node_distance, bmu_edge_distance, vector_space.get_node_block_weight(),
         genome->get_fitness()
     );
 
-    update_neighborhood(bmu, node_vector, edge_vector);
+    // What the unit holds before the insert, to tell evictions and duplicate replacements apart.
+    Island* niche = niches[bmu];
+    bool unit_was_full = niche->size() >= unit_capacity[bmu];
+    double worst_before = niche->size() > 0 ? niche->get_worst_fitness() : EXAMM_MAX_DOUBLE;
+    vector<std::pair<int32_t, string>> before;
+    for (RNN_Genome* g : niche->get_genomes()) {
+        before.push_back(std::make_pair(g->get_generation_id(), g->get_structural_hash()));
+    }
 
     genome->set_group_id(bmu);
-    int32_t insert_position = niches[bmu]->insert_genome(genome);
-    Log::info("SOM niche %d: insert position %d\n", bmu, insert_position);
+    int32_t insert_position = niche->insert_genome(genome);
+    Log::debug("SOM niche %d: insert position %d\n", bmu, insert_position);
 
+    // Kept or not, and why.
+    const char* reason = "kept";
+    int32_t removed_id = -1;
+    if (insert_position < 0) {
+        reason = (unit_was_full && genome->get_fitness() >= worst_before) ? "rejected_worse" : "rejected_duplicate";
+        total_rejected++;
+        window_rejected++;
+    } else {
+        vector<RNN_Genome*> after = niche->get_genomes();
+        for (const auto& entry : before) {
+            bool present = false;
+            for (RNN_Genome* g : after) {
+                if (g->get_generation_id() == entry.first) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) {
+                removed_id = entry.first;
+                if (entry.second == genome->get_structural_hash()) {
+                    reason = "kept_replaced_duplicate";
+                } else {
+                    reason = "kept_evicted";
+                    total_evictions++;
+                    window_evictions++;
+                }
+                break;
+            }
+        }
+    }
+
+    bool migrated = record.target_unit >= 0 && record.target_unit != bmu;
+    if (migrated) {
+        total_migrations++;
+        window_migrations++;
+    }
+    window_inserts++;
+    window_node_distance += bmu_node_distance;
+    window_edge_distance += bmu_edge_distance;
+
+    som_started = som_clock::now();
     maybe_compress();
+    insert_seconds += seconds_since(som_started);
+    som_insert_seconds += insert_seconds;
+
+    if (genome_log != NULL) {
+        string parents;
+        for (size_t i = 0; i < genome->parent_ids.size(); i++) {
+            parents += (i > 0 ? ";" : "") + to_string(genome->parent_ids[i]);
+        }
+        string generated_by;
+        for (const auto& entry : *genome->get_generated_by_map()) {
+            generated_by += (generated_by.empty() ? "" : ";") + entry.first;
+        }
+        (*genome_log) << evaluated_genomes << "," << genome->get_generation_id() << "," << parents << ","
+                      << operator_name(record.op) << "," << generated_by << "," << record.target_unit << ","
+                      << record.partner_unit << "," << bmu << "," << row_of(bmu) << "," << col_of(bmu) << ","
+                      << (migrated ? 1 : 0) << "," << bmu_node_distance << "," << bmu_edge_distance << ","
+                      << bmu_distance << "," << genome->get_bp_time_milliseconds() << ","
+                      << genome->get_bp_iterations() << "," << genome->get_fitness() << ","
+                      << genome->get_enabled_node_count() << "," << genome->get_enabled_edge_count() << ","
+                      << genome->get_enabled_recurrent_edge_count() << "," << genome->get_number_weights() << ","
+                      << insert_position << "," << (insert_position >= 0 ? 1 : 0) << "," << reason << ","
+                      << removed_id << "," << (new_global_best ? 1 : 0) << ","
+                      << (long) (1000.0 * seconds_since(start_time)) << "," << (long) (1e6 * insert_seconds)
+                      << "\n";
+        genome_log->flush();
+    }
+
+    if (map_log != NULL && health_interval > 0 && evaluated_genomes % health_interval == 0) {
+        write_map_health();
+    }
 
     if (insert_position == 0) {
         return new_global_best ? 0 : 1;
@@ -524,8 +831,10 @@ RNN_Genome* SomSpeciationStrategy::copy_partner(
 ) {
     // G2: the partner comes from the lattice neighbourhood, widened until a unit is occupied.
     int32_t used_radius = -1;
+    som_clock::time_point started = som_clock::now();
     vector<int32_t> pool =
         mating_pool_units(target_unit, mating_radius, unit_sizes(), grid_width, grid_height, wraparound, &used_radius);
+    som_select_seconds += seconds_since(started);
     if (pool.empty()) {
         return NULL;
     }
@@ -617,7 +926,8 @@ RNN_Genome* SomSpeciationStrategy::generate_for_filling(
 
 RNN_Genome* SomSpeciationStrategy::generate_for_unit(
     int32_t target_unit, uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
-    function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
+    function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover,
+    SomGenerationRecord& record
 ) {
     // The target unit is occupied (next_occupied_unit). Units no longer need to be full to
     // breed (G3c): intra crossover needs two genomes in the unit, inter crossover one plus a
@@ -642,6 +952,14 @@ RNN_Genome* SomSpeciationStrategy::generate_for_unit(
             op = OP_MUTATION;
             no_partner = true;
         }
+    }
+
+    record.target_unit = target_unit;
+    record.partner_unit = partner != NULL ? partner->get_group_id() : -1;
+    if (op == OP_MUTATION) {
+        record.op = no_partner ? SOM_OP_NO_PARTNER : SOM_OP_MUTATION;
+    } else {
+        record.op = op == OP_INTRA ? SOM_OP_INTRA : SOM_OP_INTER;
     }
 
     if (op == OP_MUTATION) {
@@ -697,16 +1015,19 @@ RNN_Genome* SomSpeciationStrategy::generate_genome(
     function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
 ) {
     RNN_Genome* new_genome = NULL;
+    som_clock::time_point select_started = som_clock::now();
     int32_t target_unit = is_filling() ? -1 : next_occupied_unit();
+    som_select_seconds += seconds_since(select_started);
 
+    SomGenerationRecord record = {SOM_OP_FILL, -1, -1};
     if (target_unit < 0) {
         new_genome = generate_for_filling(rng_0_1, generator, mutate);
     } else {
-        new_genome = generate_for_unit(target_unit, rng_0_1, generator, mutate, crossover);
+        new_genome = generate_for_unit(target_unit, rng_0_1, generator, mutate, crossover, record);
     }
 
     if (new_genome == NULL) {
-        Log::info("SOM niche %d: regenerate after null genome\n", target_unit);
+        Log::debug("SOM niche %d: regenerate after null genome\n", target_unit);
         return generate_genome(rng_0_1, generator, mutate, crossover);
     }
 
@@ -717,6 +1038,9 @@ RNN_Genome* SomSpeciationStrategy::generate_genome(
     }
     // The unit it was bred for (-1 while filling); insert_genome moves it to its BMU.
     new_genome->set_group_id(target_unit);
+    // Kept until the genome comes back evaluated. Genomes still out at the end of the run
+    // leave an entry each, at most one per worker.
+    pending[generated_genomes] = record;
 
     // G5: no copy is inserted before evaluation. insert_genome sees only evaluated genomes,
     // so the map never learns from untrained weights and evaluated_genomes (the max_genomes

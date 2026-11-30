@@ -328,6 +328,14 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     bool wraparound = !argument_exists(arguments, "--som_no_wraparound");
     strategy->set_parent_selection(mating_radius, partner_rule, wraparound);
 
+    // Logging (G13, G14): per-genome and map health CSVs next to EXAMM's own logs.
+    int32_t health_interval = 100;
+    get_argument(arguments, "--som_health_interval", false, health_interval);
+    strategy->set_health_interval(health_interval);
+    string output_directory = "";
+    get_argument(arguments, "--output_directory", false, output_directory);
+    strategy->set_log_directory(output_directory);
+
     return strategy;
 }
 
