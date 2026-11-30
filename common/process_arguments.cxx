@@ -264,9 +264,11 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     int32_t num_mutations = 1;
     get_argument(arguments, "--num_mutations", false, num_mutations);
 
-    double learning_rate = 0.5;
+    // Research Plan start values (constant, no decay). The earlier 0.5 and 2.0 moved the whole
+    // 3x3 map as one and, with re-assignment, left a third of N alive (smoke runs, 29 Nov).
+    double learning_rate = 0.1;
     get_argument(arguments, "--som_learning_rate", false, learning_rate);
-    double neighborhood_radius = 2.0;
+    double neighborhood_radius = 1.0;
     get_argument(arguments, "--som_sigma", false, neighborhood_radius);
     double learning_rate_decay = 0.0;
     get_argument(arguments, "--som_learning_rate_decay", false, learning_rate_decay);
