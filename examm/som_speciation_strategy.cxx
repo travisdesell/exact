@@ -127,10 +127,16 @@ SomSpeciationStrategy::SomSpeciationStrategy(
       window_rejected(0),
       window_node_distance(0.0),
       window_edge_distance(0.0),
+      reassign_membership(true),
+      total_reassign_moves(0),
+      total_reassign_evictions(0),
+      window_reassign_moves(0),
+      window_reassign_evictions(0),
       start_time(std::chrono::steady_clock::now()),
       som_insert_seconds(0.0),
       som_select_seconds(0.0),
       som_health_seconds(0.0),
+      som_reassign_seconds(0.0),
       seed_genome(_seed_genome),
       global_best_genome(NULL),
       possible_node_types(_possible_node_types) {
@@ -193,14 +199,15 @@ string SomSpeciationStrategy::genome_log_header() {
     return "Evaluated,Generation_ID,Parent_IDs,Operator,Generated_By,Target_Unit,Partner_Unit,BMU,BMU_Row,BMU_Col,"
            "Migrated,Node_Distance,Edge_Distance,Distance,Eval_Ms,BP_Epochs,Fitness,Enabled_Nodes,Enabled_Edges,"
            "Enabled_Rec_Edges,Weights,Unit_Position,Kept,Reason,Removed_Generation_ID,New_Global_Best,Wall_Ms,"
-           "SOM_Insert_Us";
+           "SOM_Insert_Us,Reassign_Moves,Reassign_Evictions,Reassign_Us";
 }
 
 string SomSpeciationStrategy::map_log_header() {
     return "Evaluated,Wall_Seconds,Living,Occupied_Units,Max_Unit_Share,Quantisation_Error,Topographic_Error,"
            "Misfiled_Share,Window_Inserts,Window_Migrations,Window_Evictions,Window_Rejected,"
-           "Mean_Node_Distance,Mean_Edge_Distance,Node_Block_Weight,Node_Vector_Size,Edge_Vector_Size,Alpha,Sigma,"
-           "SOM_Insert_Seconds,SOM_Select_Seconds,SOM_Health_Seconds,SOM_Share_Of_Wall";
+           "Window_Reassign_Moves,Window_Reassign_Evictions,Mean_Node_Distance,Mean_Edge_Distance,"
+           "Node_Block_Weight,Node_Vector_Size,Edge_Vector_Size,Alpha,Sigma,SOM_Insert_Seconds,SOM_Select_Seconds,"
+           "SOM_Health_Seconds,SOM_Reassign_Seconds,SOM_Share_Of_Wall";
 }
 
 void SomSpeciationStrategy::set_log_directory(const string& dir) {
@@ -257,6 +264,102 @@ double SomSpeciationStrategy::get_som_select_seconds() const {
 
 double SomSpeciationStrategy::get_som_health_seconds() const {
     return som_health_seconds;
+}
+
+void SomSpeciationStrategy::set_reassign_membership(bool reassign) {
+    reassign_membership = reassign;
+    Log::info(
+        "SOM membership: %s\n", reassign_membership ? "re-assign to the current BMU after every insert"
+                                                    : "sticky (genomes stay where inserted)"
+    );
+}
+
+bool SomSpeciationStrategy::get_reassign_membership() const {
+    return reassign_membership;
+}
+
+int32_t SomSpeciationStrategy::get_total_reassign_moves() const {
+    return total_reassign_moves;
+}
+
+int32_t SomSpeciationStrategy::get_total_reassign_evictions() const {
+    return total_reassign_evictions;
+}
+
+double SomSpeciationStrategy::get_som_reassign_seconds() const {
+    return som_reassign_seconds;
+}
+
+void SomSpeciationStrategy::reassign(int32_t& moves, int32_t& evictions) {
+    moves = 0;
+    evictions = 0;
+
+    // Current BMU of every living genome, unit by unit in stored order.
+    vector<vector<int32_t>> new_unit(number_units);
+    vector<bool> touched(number_units, false);
+    vector<double> node_vector, edge_vector;
+    for (int32_t u = 0; u < number_units; u++) {
+        for (RNN_Genome* g : niches[u]->get_genomes()) {
+            vector_space.encode_genome(g, node_vector, edge_vector);
+            int32_t b = find_bmu(node_vector, edge_vector);
+            new_unit[u].push_back(b);
+            if (b != u) {
+                moves++;
+                touched[u] = true;
+                touched[b] = true;
+            }
+        }
+    }
+    if (moves == 0) {
+        return;
+    }
+
+    // Members of each touched unit after the move. Untouched units neither lose nor gain.
+    vector<vector<RNN_Genome*>> members(number_units);
+    vector<vector<RNN_Genome*>> old_genomes(number_units);
+    for (int32_t u = 0; u < number_units; u++) {
+        vector<RNN_Genome*> genomes = niches[u]->get_genomes();
+        if (touched[u]) {
+            old_genomes[u] = genomes;
+        }
+        for (size_t i = 0; i < genomes.size(); i++) {
+            int32_t b = new_unit[u][i];
+            if (touched[b]) {
+                members[b].push_back(genomes[i]);
+            }
+        }
+    }
+
+    // Island has no remove, so a touched unit is rebuilt: a fresh Island filled best first, which
+    // keeps the best `capacity` genomes and drops a worse exact duplicate, as Island always does.
+    // Island::insert_genome stores copies, so the old genomes and Islands are freed afterwards
+    // (Island has no destructor and never frees its genomes).
+    vector<Island*> old_islands;
+    for (int32_t t = 0; t < number_units; t++) {
+        if (!touched[t]) {
+            continue;
+        }
+        std::stable_sort(members[t].begin(), members[t].end(), [](RNN_Genome* a, RNN_Genome* b) {
+            return a->get_fitness() < b->get_fitness();
+        });
+        Island* rebuilt = new Island(t, unit_capacity[t]);
+        for (RNN_Genome* g : members[t]) {
+            g->set_group_id(t);
+            if (rebuilt->insert_genome(g) < 0) {
+                evictions++;
+            }
+        }
+        old_islands.push_back(niches[t]);
+        niches[t] = rebuilt;
+    }
+    for (int32_t u = 0; u < number_units; u++) {
+        for (RNN_Genome* g : old_genomes[u]) {
+            delete g;
+        }
+    }
+    for (Island* island : old_islands) {
+        delete island;
+    }
 }
 
 int32_t SomSpeciationStrategy::row_of(int32_t index) const {
@@ -462,6 +565,10 @@ int32_t SomSpeciationStrategy::get_unit_size(int32_t unit) const {
     return niches[unit]->size();
 }
 
+vector<RNN_Genome*> SomSpeciationStrategy::get_unit_genomes(int32_t unit) const {
+    return niches[unit]->get_genomes();
+}
+
 int32_t SomSpeciationStrategy::get_number_units() const {
     return number_units;
 }
@@ -656,18 +763,19 @@ void SomSpeciationStrategy::write_map_health() {
     som_health_seconds += seconds_since(started);
 
     double wall = seconds_since(start_time);
-    double som_seconds = som_insert_seconds + som_select_seconds + som_health_seconds;
+    double som_seconds = som_insert_seconds + som_select_seconds + som_health_seconds + som_reassign_seconds;
     double mean_node = window_inserts > 0 ? window_node_distance / window_inserts : 0.0;
     double mean_edge = window_inserts > 0 ? window_edge_distance / window_inserts : 0.0;
 
     (*map_log) << evaluated_genomes << "," << wall << "," << health.living << "," << health.occupied_units << ","
                << health.max_unit_share << "," << health.quantisation_error << "," << health.topographic_error << ","
                << health.misfiled_share << "," << window_inserts << "," << window_migrations << ","
-               << window_evictions << "," << window_rejected << "," << mean_node << "," << mean_edge << ","
+               << window_evictions << "," << window_rejected << "," << window_reassign_moves << ","
+               << window_reassign_evictions << "," << mean_node << "," << mean_edge << ","
                << vector_space.get_node_block_weight() << "," << vector_space.get_node_vector_size() << ","
                << vector_space.get_edge_vector_size() << "," << current_alpha() << "," << current_sigma() << ","
                << som_insert_seconds << "," << som_select_seconds << "," << som_health_seconds << ","
-               << (wall > 0.0 ? som_seconds / wall : 0.0) << std::endl;
+               << som_reassign_seconds << "," << (wall > 0.0 ? som_seconds / wall : 0.0) << std::endl;
 
     Log::info(
         "SOM map at %d inserts: %d of %d units occupied, largest unit %.0f%% of %d genomes, QE=%f TE=%f, "
@@ -680,6 +788,8 @@ void SomSpeciationStrategy::write_map_health() {
     window_migrations = 0;
     window_evictions = 0;
     window_rejected = 0;
+    window_reassign_moves = 0;
+    window_reassign_evictions = 0;
     window_node_distance = 0.0;
     window_edge_distance = 0.0;
 }
@@ -792,6 +902,20 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
     insert_seconds += seconds_since(som_started);
     som_insert_seconds += insert_seconds;
 
+    // G8: the map has moved, so every genome goes to its current BMU (unless sticky).
+    int32_t reassign_moves = 0, reassign_evictions = 0;
+    double reassign_seconds = 0.0;
+    if (reassign_membership) {
+        som_started = som_clock::now();
+        reassign(reassign_moves, reassign_evictions);
+        reassign_seconds = seconds_since(som_started);
+        som_reassign_seconds += reassign_seconds;
+        total_reassign_moves += reassign_moves;
+        total_reassign_evictions += reassign_evictions;
+        window_reassign_moves += reassign_moves;
+        window_reassign_evictions += reassign_evictions;
+    }
+
     if (genome_log != NULL) {
         string parents;
         for (size_t i = 0; i < genome->parent_ids.size(); i++) {
@@ -812,6 +936,7 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
                       << insert_position << "," << (insert_position >= 0 ? 1 : 0) << "," << reason << ","
                       << removed_id << "," << (new_global_best ? 1 : 0) << ","
                       << (long) (1000.0 * seconds_since(start_time)) << "," << (long) (1e6 * insert_seconds)
+                      << "," << reassign_moves << "," << reassign_evictions << "," << (long) (1e6 * reassign_seconds)
                       << "\n";
         genome_log->flush();
     }

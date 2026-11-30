@@ -589,7 +589,8 @@ int32_t Island::insert_genome(RNN_Genome* genome) {
         status = Island::FILLED;
     }
 
-    Log::info("Island %d: genomes.size(): %d, max_size: %d, status: %d\n", id, genomes.size(), max_size, status);
+    // debug, not info: the SOM strategy re-inserts whole units when it re-assigns (G8, G16).
+    Log::debug("Island %d: genomes.size(): %d, max_size: %d, status: %d\n", id, genomes.size(), max_size, status);
 
     if ((int32_t) genomes.size() > max_size) {
         // island was full before insert so now we need to

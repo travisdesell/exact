@@ -328,6 +328,9 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     bool wraparound = !argument_exists(arguments, "--som_no_wraparound");
     strategy->set_parent_selection(mating_radius, partner_rule, wraparound);
 
+    // Membership (G8, D8): re-assign to the current BMU after every insert unless --som_sticky.
+    strategy->set_reassign_membership(!argument_exists(arguments, "--som_sticky"));
+
     // Logging (G13, G14): per-genome and map health CSVs next to EXAMM's own logs.
     int32_t health_interval = 100;
     get_argument(arguments, "--som_health_interval", false, health_interval);

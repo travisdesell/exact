@@ -684,8 +684,8 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
     auto mcol = [&map_header](const string& name) {
         return (int32_t) (std::find(map_header.begin(), map_header.end(), name) - map_header.begin());
     };
-    bool map_widths = true, map_ranges = true, map_windows = true;
-    int32_t sum_migrations = 0, sum_evictions = 0, sum_rejected = 0;
+    bool map_widths = true, map_ranges = true, map_windows = true, none_misfiled = true;
+    int32_t sum_migrations = 0, sum_evictions = 0, sum_rejected = 0, sum_moves = 0, sum_reassign_evictions = 0;
     for (size_t r = 1; r < map_rows.size(); r++) {
         const vector<string>& row = map_rows[r];
         if (row.size() != map_header.size()) {
@@ -707,7 +707,26 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
         sum_migrations += std::stoi(row[mcol("Window_Migrations")]);
         sum_evictions += std::stoi(row[mcol("Window_Evictions")]);
         sum_rejected += std::stoi(row[mcol("Window_Rejected")]);
+        sum_moves += std::stoi(row[mcol("Window_Reassign_Moves")]);
+        sum_reassign_evictions += std::stoi(row[mcol("Window_Reassign_Evictions")]);
+        none_misfiled = none_misfiled && misfiled == 0.0;
     }
+    check(none_misfiled, "G8: with re-assignment (the default) no genome is misfiled at any health row");
+    check(
+        sum_moves == s->get_total_reassign_moves() && sum_reassign_evictions == s->get_total_reassign_evictions(),
+        "G8: window re-assignment counts add up to the run totals"
+    );
+    int32_t genome_log_moves = 0;
+    for (size_t r = 1; r < rows.size(); r++) {
+        if (rows[r].size() == header.size()) {
+            genome_log_moves += std::stoi(rows[r][col("Reassign_Moves")]);
+        }
+    }
+    check(genome_log_moves == s->get_total_reassign_moves(), "G8: genome log re-assignment moves add up");
+    Log::info(
+        "re-assignment: %d moves, %d evictions over %d inserts\n", s->get_total_reassign_moves(),
+        s->get_total_reassign_evictions(), total
+    );
     check(map_widths, "G14: every map row has as many columns as the header");
     check(map_ranges, "G14: living, occupancy, shares and errors are in range");
     check(map_windows, "G14: rows fall every 5 inserts and each window holds 5 inserts");
@@ -737,6 +756,97 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
     check(s->get_som_health_seconds() > 0.0, "G15: map health time is measured");
 
     delete examm;
+}
+
+// G8: re-assignment. A 3x1 map with alpha = 1 and a tiny sigma, so only the BMU moves and it
+// jumps exactly onto each insert. Every genome has the seed's structure and all weights equal to
+// one value v, so descriptor distance is proportional to |v1 - v2| and the map is effectively 1D.
+// Island keeps one genome per structure in a unit, so each unit holds one genome.
+//
+//   insert      v     fitness  BMU (prototype moves to v)       afterwards
+//   A          +3.0   5        unit a                           a: A
+//   B          -3.0   5        unit b                           b: B
+//   C           0.0   1        unit c (the one left near 0)     c: C
+//   X          +1.4   5        c (1.4 < 1.6 to a)               C is better, X rejected; C stays (1.4 < 3)
+//   Y          -1.6   4        b (1.4 < 3.0 to c)               Y replaces B; C stays (1.4 < 1.6)
+//   Z          +2.1   5        c (0.7 < 0.9 to a)               Z rejected; now C is 2.1 from c, 1.6 from b:
+//                                                               re-assignment moves C to b, where Y (worse,
+//                                                               same structure) is dropped: 1 move, 1 eviction.
+// With sticky membership C stays in c although its BMU is b: one of the three living genomes
+// (A, C, Y) is misfiled.
+static void test_reassign(RNN_Genome* seed, bool reassign) {
+    Log::info("\n========== G8: re-assignment (%s) ==========\n", reassign ? "re-assign" : "sticky");
+    vector<string> types = {"simple"};
+    RNN_Genome* flat_seed = seed->copy();
+    vector<double> zeros(flat_seed->get_number_weights(), 0.0);
+    flat_seed->set_weights(zeros);
+
+    SomSpeciationStrategy* s = new SomSpeciationStrategy(
+        3, 1, 2, 0.7, 0.3, 0.0, flat_seed, 1, /*alpha*/ 1.0, /*sigma*/ 1e-3, 0.0, 0.0, /*compress*/ 0, types
+    );
+    s->set_prototype_initialization(0.01, 7);
+    s->set_reassign_membership(reassign);
+    function<void(int32_t, RNN_Genome*)> no_mutate = [](int32_t, RNN_Genome*) {};
+    s->initialize_population(no_mutate);
+
+    auto unit_of = [s](int32_t generation_id) {
+        for (int32_t u = 0; u < s->get_number_units(); u++) {
+            for (RNN_Genome* g : s->get_unit_genomes(u)) {
+                if (g->get_generation_id() == generation_id) {
+                    return u;
+                }
+            }
+        }
+        return -1;
+    };
+    auto insert = [s, flat_seed](int32_t id, double v, double fitness) {
+        RNN_Genome* g = flat_seed->copy();
+        vector<double> weights(g->get_number_weights(), v);
+        g->set_weights(weights);
+        g->set_generation_id(id);
+        SomGenomeTestAccess::set_fitness(g, fitness);
+        s->insert_genome(g);
+        delete g;
+    };
+
+    const int32_t A = 1, B = 2, C = 3, X = 4, Y = 5, Z = 6;
+    insert(A, 3.0, 5.0);
+    insert(B, -3.0, 5.0);
+    insert(C, 0.0, 1.0);
+    int32_t unit_a = unit_of(A), unit_b = unit_of(B), unit_c = unit_of(C);
+    check(
+        unit_a >= 0 && unit_b >= 0 && unit_c >= 0 && unit_a != unit_b && unit_b != unit_c && unit_a != unit_c,
+        "precondition: A, B and C start in three different units"
+    );
+    insert(X, 1.4, 5.0);
+    insert(Y, -1.6, 4.0);
+    check(unit_of(C) == unit_c && unit_of(Y) == unit_b && unit_of(B) == -1, "precondition: Y replaced B; C has not moved");
+    int32_t moves_before = s->get_total_reassign_moves();
+    insert(Z, 2.1, 5.0);
+
+    SomMapHealth h = s->compute_map_health();
+    if (reassign) {
+        check(moves_before == 0, "G8: no genome moves before the map has moved far enough");
+        check(unit_of(C) == unit_b, "G8: C moves to its new BMU, unit b");
+        check(unit_of(Y) == -1, "G8: Y, worse and the same structure, is dropped from unit b");
+        check(s->get_unit_size(unit_c) == 0, "G8: unit c is left empty");
+        check(unit_of(A) == unit_a, "G8: A, still nearest unit a, stays");
+        check(
+            s->get_total_reassign_moves() == 1 && s->get_total_reassign_evictions() == 1,
+            "G8: one move and one eviction are counted"
+        );
+        check(h.misfiled_share == 0.0, "G8: after re-assignment no genome is misfiled");
+        check(s->get_som_reassign_seconds() > 0.0, "G15: re-assignment time is measured");
+    } else {
+        check(unit_of(C) == unit_c && unit_of(Y) == unit_b, "sticky: C and Y stay where they were inserted");
+        check(s->get_total_reassign_moves() == 0, "sticky: nothing is re-assigned");
+        check(
+            h.living == 3 && std::fabs(h.misfiled_share - 1.0 / 3.0) < 1e-12,
+            "sticky: C, now nearer unit b, is the one misfiled genome of three"
+        );
+    }
+    delete s;
+    delete flat_seed;
 }
 
 // G14 on a one-unit map: everything maps to the one unit, so nothing is misfiled, the
@@ -867,6 +977,8 @@ int main(int argc, char** argv) {
     get_argument(arguments, "--output_directory", true, test_output_directory);
     test_logging(seed, test_output_directory);
     test_map_health_single_unit(seed);
+    test_reassign(seed, true);
+    test_reassign(seed, false);
 
     delete g1;
     delete g2;

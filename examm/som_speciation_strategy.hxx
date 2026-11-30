@@ -142,11 +142,20 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     double window_node_distance;  // sums of the BMU distance components, for mu
     double window_edge_distance;
 
+    // Membership (G8, D8): after each insert, move every genome to its current BMU and trim
+    // overfull units (the toy's reassign), or leave genomes where they were inserted (sticky).
+    bool reassign_membership;
+    int32_t total_reassign_moves;      // genomes moved to a new unit by re-assignment
+    int32_t total_reassign_evictions;  // genomes dropped because their new unit was full (or a duplicate)
+    int32_t window_reassign_moves;
+    int32_t window_reassign_evictions;
+
     // Overhead (G15), in seconds of the master's time.
     std::chrono::steady_clock::time_point start_time;
-    double som_insert_seconds;  // catalogue, encode, BMU, update and compress
-    double som_select_seconds;  // round robin and mating pool
-    double som_health_seconds;  // map health rows
+    double som_insert_seconds;    // catalogue, encode, BMU, update and compress
+    double som_select_seconds;    // round robin and mating pool
+    double som_health_seconds;    // map health rows
+    double som_reassign_seconds;  // re-assignment after each insert
 
     RNN_Genome* seed_genome;
     RNN_Genome* global_best_genome;
@@ -191,6 +200,13 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     double current_sigma() const;
     void write_map_health();
 
+    /**
+     * G8: recompute every living genome's BMU; units that lose or gain a genome are rebuilt
+     * best-first at their capacity, so an overfull unit drops its worst. Returns the moves and
+     * evictions of this pass.
+     */
+    void reassign(int32_t& moves, int32_t& evictions);
+
    public:
     SomSpeciationStrategy(
         int32_t _grid_width, int32_t _grid_height, int32_t _max_niche_size, double _mutation_rate,
@@ -229,6 +245,8 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     /** Read-only views for tests and logging. */
     const vector<SomUnit>& get_units() const;
     int32_t get_unit_size(int32_t unit) const;
+    /** The genomes a unit holds (owned by the strategy; do not delete). */
+    vector<RNN_Genome*> get_unit_genomes(int32_t unit) const;
     int32_t get_number_units() const;
     int32_t get_count_mutation() const;
     int32_t get_count_intra_crossover() const;
@@ -246,6 +264,13 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     void set_log_directory(const string& dir);
     /** Inserts between map health rows (default 100; 0 switches the rows off). */
     void set_health_interval(int32_t interval);
+
+    /** G8: true (default) re-assigns genomes to their current BMU after every insert; false is sticky. */
+    void set_reassign_membership(bool reassign);
+    bool get_reassign_membership() const;
+    int32_t get_total_reassign_moves() const;
+    int32_t get_total_reassign_evictions() const;
+    double get_som_reassign_seconds() const;
 
     /** Map health now, over the living genomes. Encodes every living genome, so not free. */
     SomMapHealth compute_map_health() const;
