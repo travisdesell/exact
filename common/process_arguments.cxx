@@ -428,3 +428,18 @@ vector<vector<double> > slice_time_series(
     }
     return current_time_series;
 }
+
+long pad_evaluation(std::chrono::steady_clock::time_point started, int32_t pad_ms) {
+    if (pad_ms <= 0) {
+        return 0;
+    }
+    std::chrono::steady_clock::time_point target = started + std::chrono::milliseconds(pad_ms);
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (now >= target) {
+        long overrun = std::chrono::duration_cast<std::chrono::milliseconds>(now - target).count();
+        Log::warning("evaluation took %ld ms longer than --pad_evaluation_ms %d; not equalised\n", overrun, pad_ms);
+        return overrun;
+    }
+    std::this_thread::sleep_until(target);
+    return 0;
+}

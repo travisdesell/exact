@@ -73,6 +73,8 @@ class EXAMM {
     ofstream* log_file;
     ofstream* op_log_file;
     ofstream* genome_stats_log_file;
+    ofstream* genome_log_file;  // one row per returned genome, for every strategy (evaluation-time bias)
+    int32_t returned_genomes;   // genomes back from workers, NaN-fitness discards included
     ofstream* size_log_file;
     ofstream* generate_geneome_size_log_file;
     ofstream* best_genome_size_log;
@@ -157,6 +159,8 @@ class EXAMM {
     void set_evolution_hyper_parameters();
     void initialize_seed_genome();
     void update_op_log_statistics(RNN_Genome* genome, int32_t insert_position);
+    /** One genome_log.csv row. insert_position < 0: not kept; nan_fitness: discarded before the strategy saw it. */
+    void write_genome_log(RNN_Genome* genome, int32_t insert_position, bool nan_fitness);
 };
 
 #endif

@@ -37,6 +37,8 @@ vector<string> arguments;
 EXAMM* examm;
 WeightUpdate* weight_update_method;
 
+int32_t pad_evaluation_ms = 0;  // --pad_evaluation_ms: equalised evaluation time (bias experiments)
+
 bool finished = false;
 
 vector<vector<vector<double> > > training_inputs;
@@ -248,9 +250,11 @@ void worker(int32_t rank) {
             // have each worker write the backproagation to a separate log file
             string log_id = "genome_" + to_string(genome->get_generation_id()) + "_worker_" + to_string(rank);
             Log::set_id(log_id);
+            std::chrono::steady_clock::time_point evaluation_started = std::chrono::steady_clock::now();
             genome->backpropagate_stochastic(
                 training_inputs, training_outputs, validation_inputs, validation_outputs, weight_update_method
             );
+            pad_evaluation(evaluation_started, pad_evaluation_ms);
             Log::release_id(log_id);
 
             // go back to the worker's log for MPI communication
@@ -285,6 +289,11 @@ int main(int argc, char** argv) {
     Log::set_id("main_" + to_string(rank));
     Log::restrict_to_rank(0);
     std::cout << "initailized log!" << std::endl;
+
+    get_argument(arguments, "--pad_evaluation_ms", false, pad_evaluation_ms);
+    if (pad_evaluation_ms > 0) {
+        Log::info("Equalised evaluation time: every evaluation is padded to %d ms\n", pad_evaluation_ms);
+    }
 
     TimeSeriesSets* time_series_sets = NULL;
     time_series_sets = TimeSeriesSets::generate_from_arguments(arguments);
