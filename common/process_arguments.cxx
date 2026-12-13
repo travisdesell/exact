@@ -348,6 +348,10 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     int32_t health_interval = 100;
     get_argument(arguments, "--som_health_interval", false, health_interval);
     strategy->set_health_interval(health_interval);
+    // Live dashboard: som.json every N inserts (default 1); 0 turns it off (timed runs).
+    int32_t viz_interval = 1;
+    get_argument(arguments, "--som_viz_interval", false, viz_interval);
+    strategy->set_viz_interval(viz_interval);
     string output_directory = "";
     get_argument(arguments, "--output_directory", false, output_directory);
     strategy->set_log_directory(output_directory);

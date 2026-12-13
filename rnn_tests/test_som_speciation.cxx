@@ -777,6 +777,53 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
     delete examm;
 }
 
+// --som_viz_interval: 0 writes no dashboard at all; N rewrites som.json every N inserts.
+static int32_t run_viz_inserts(RNN_Genome* seed, int32_t viz_interval, const string& dir, int32_t total) {
+    vector<string> types = {"simple"};
+    WeightRules* weight_rules = new WeightRules();
+    GenomeProperty* genome_property = new GenomeProperty();
+    genome_property->set_bp_iterations(1);
+    SomSpeciationStrategy* s =
+        new SomSpeciationStrategy(2, 2, 3, 0.5, 0.25, 0.25, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
+    s->set_viz_interval(viz_interval);
+    s->set_log_directory(dir);
+    bool dashboard = !s->get_viz_directory().empty();
+    EXAMM* examm = new EXAMM(
+        3, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0
+    );
+    examm->set_possible_node_types(types);
+    minstd_rand0 generator(17);
+    uniform_real_distribution<double> rng_0_1(0.0, 1.0);
+    function<void(int32_t, RNN_Genome*)> mutate_fn = [examm](int32_t n, RNN_Genome* g) { examm->mutate(n, g); };
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover_fn = [examm](RNN_Genome* x, RNN_Genome* y) {
+        return examm->crossover(x, y);
+    };
+    for (int32_t i = 0; i < total; i++) {
+        RNN_Genome* g = s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+        SomGenomeTestAccess::set_fitness(g, 1.0 + rng_0_1(generator));
+        s->insert_genome(g);
+        delete g;
+    }
+    delete examm;
+    return dashboard ? 1 : 0;
+}
+
+static void test_viz_interval(RNN_Genome* seed, const string& output_directory) {
+    Log::info("\n========== Live dashboard interval (--som_viz_interval) ==========\n");
+    string off_dir = output_directory + "/som_viz_off_test";
+    check(run_viz_inserts(seed, 0, off_dir, 10) == 0, "interval 0: no dashboard directory is set");
+    check(!std::ifstream(off_dir + "/som_viz/som.json").good(), "interval 0: som.json is never written");
+    check(std::ifstream(off_dir + "/som_genome_log.csv").good(), "interval 0: the CSV logs are still written");
+
+    string every_dir = output_directory + "/som_viz_every7_test";
+    check(run_viz_inserts(seed, 7, every_dir, 20) == 1, "interval 7: dashboard directory is set");
+    std::ifstream json(every_dir + "/som_viz/som.json");
+    std::stringstream buffer;
+    buffer << json.rdbuf();
+    check(buffer.str().find("\"evaluated\":14,") != string::npos,
+          "interval 7: after 20 inserts som.json was last rewritten at insert 14");
+}
+
 // G8: re-assignment. A 3x1 map with alpha = 1 and a tiny sigma, so only the BMU moves and it
 // jumps exactly onto each insert. Every genome has the seed's structure and all weights equal to
 // one value v, so descriptor distance is proportional to |v1 - v2| and the map is effectively 1D.
@@ -995,6 +1042,7 @@ int main(int argc, char** argv) {
     string test_output_directory;
     get_argument(arguments, "--output_directory", true, test_output_directory);
     test_logging(seed, test_output_directory);
+    test_viz_interval(seed, test_output_directory);
     test_map_health_single_unit(seed);
     test_reassign(seed, true);
     test_reassign(seed, false);

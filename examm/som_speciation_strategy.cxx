@@ -65,6 +65,7 @@ SomSpeciationStrategy::SomSpeciationStrategy(
       map_log(NULL),
       health_interval(100),
       viz_directory(""),
+      viz_interval(1),
       last_bmu(-1),
       total_migrations(0),
       total_evictions(0),
@@ -184,15 +185,26 @@ void SomSpeciationStrategy::set_log_directory(const string& dir) {
         }
     }
 
+    Log::info("SOM logs in %s (map health every %d inserts)\n", dir.c_str(), health_interval);
+    if (viz_interval <= 0) {
+        viz_directory = "";
+        return;
+    }
     viz_directory = dir + "/som_viz";
     mkpath(viz_directory.c_str(), 0777);
     write_som_html();
     write_som_viz();
-    Log::info("SOM logs in %s (map health every %d inserts)\n", dir.c_str(), health_interval);
     Log::info(
-        "SOM live dashboard: %s/som.html  (serve with: cd %s && python3 -m http.server 8765)\n",
-        viz_directory.c_str(), viz_directory.c_str()
+        "SOM live dashboard every %d inserts: %s/som.html  (serve with: cd %s && python3 -m http.server 8765)\n",
+        viz_interval, viz_directory.c_str(), viz_directory.c_str()
     );
+}
+
+void SomSpeciationStrategy::set_viz_interval(int32_t interval) {
+    viz_interval = std::max(0, interval);
+    if (viz_interval == 0) {
+        viz_directory = "";
+    }
 }
 
 string SomSpeciationStrategy::get_viz_directory() const {
@@ -1349,7 +1361,7 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
     }
 
     last_bmu = bmu;
-    if (!viz_directory.empty()) {
+    if (!viz_directory.empty() && viz_interval > 0 && evaluated_genomes % viz_interval == 0) {
         write_som_viz();
     }
 

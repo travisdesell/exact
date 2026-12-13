@@ -131,8 +131,10 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     int32_t health_interval;  // write a map health row every this many inserts (0 = never)
     map<int32_t, SomGenerationRecord> pending;  // generation id -> how it was bred, until inserted
 
-    // Live SOM dashboard under <log_dir>/som_viz/ (som.html + som.json rewritten every insert).
+    // Live SOM dashboard under <log_dir>/som_viz/ (som.html + som.json rewritten every
+    // viz_interval inserts; 0 = no dashboard).
     string viz_directory;
+    int32_t viz_interval;
     int32_t last_bmu;
     void write_som_html() const;
     void write_som_viz();
@@ -274,12 +276,20 @@ class SomSpeciationStrategy : public SpeciationStrategy {
      * every health_interval inserts) into dir, which is created if missing. Without this
      * call no CSV is written.
      *
-     * Also creates dir/som_viz/som.html (static dashboard) and rewrites dir/som_viz/som.json
-     * on every insert so the map can be watched live in a browser.
+     * Unless the viz interval is 0, also creates dir/som_viz/som.html (static dashboard) and
+     * rewrites dir/som_viz/som.json every viz-interval inserts so the map can be watched live in
+     * a browser.
      */
     void set_log_directory(const string& dir);
-    /** Directory of the live dashboard, or empty if logging was never enabled. */
+    /** Directory of the live dashboard, or empty if it is off or logging was never enabled. */
     string get_viz_directory() const;
+    /**
+     * Inserts between dashboard rewrites (--som_viz_interval; default 1 = every insert, 0 = no
+     * dashboard). Each rewrite serialises every living genome on the master's critical path
+     * (about 2 ms at N = 45), so set 0 for runs whose overhead or timing is measured. Setting 0
+     * after set_log_directory() stops the rewrites and leaves the files already written.
+     */
+    void set_viz_interval(int32_t interval);
     /** Inserts between map health rows (default 100; 0 switches the rows off). */
     void set_health_interval(int32_t interval);
 
