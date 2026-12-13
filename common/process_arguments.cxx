@@ -124,6 +124,9 @@ SpeciationStrategy* generate_speciation_strategy_from_arguments(
     } else if (is_som_strategy(speciation_method)) {
         Log::info("Using SOM speciation strategy\n");
         speciation_strategy = generate_som_speciation_strategy_from_arguments(arguments, seed_genome);
+    } else if (is_map_elites_strategy(speciation_method)) {
+        Log::info("Using MAP-Elites speciation strategy\n");
+        speciation_strategy = generate_map_elites_speciation_strategy_from_arguments(arguments, seed_genome);
     } else {
         Log::fatal("Wrong speciation strategy method %s\n", speciation_method.c_str());
         exit(1);
@@ -352,6 +355,89 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     int32_t viz_interval = 1;
     get_argument(arguments, "--som_viz_interval", false, viz_interval);
     strategy->set_viz_interval(viz_interval);
+    string output_directory = "";
+    get_argument(arguments, "--output_directory", false, output_directory);
+    strategy->set_log_directory(output_directory);
+
+    return strategy;
+}
+
+bool is_map_elites_strategy(string strategy_name) {
+    return strategy_name.compare("map_elites") == 0;
+}
+
+MapElitesSpeciationStrategy* generate_map_elites_speciation_strategy_from_arguments(
+    const vector<string>& arguments, RNN_Genome* seed_genome
+) {
+    // Descriptors (D3: hand descriptors), e.g. --me_descriptors hidden_nodes recurrent_depth.
+    vector<string> names;
+    get_argument_vector(arguments, "--me_descriptors", false, names);
+    if (names.empty()) {
+        names = {"hidden_nodes", "recurrent_depth"};
+    }
+    // Bins: one value for every descriptor, or one per descriptor. Default 10.
+    vector<int32_t> bins;
+    get_argument_vector(arguments, "--me_bins", false, bins);
+    if (bins.empty()) {
+        bins.push_back(10);
+    }
+    // Bounds: one per descriptor; missing ones take the descriptor's default.
+    vector<double> mins, maxs;
+    get_argument_vector(arguments, "--me_min", false, mins);
+    get_argument_vector(arguments, "--me_max", false, maxs);
+    if (bins.size() != 1 && bins.size() != names.size()) {
+        Log::fatal("--me_bins needs one value or one per descriptor (%zu descriptors)\n", names.size());
+        exit(1);
+    }
+    if ((!mins.empty() && mins.size() != names.size()) || (!maxs.empty() && maxs.size() != names.size())) {
+        Log::fatal("--me_min and --me_max need one value per descriptor (%zu descriptors)\n", names.size());
+        exit(1);
+    }
+
+    vector<MapElitesDimension> dimensions;
+    for (size_t i = 0; i < names.size(); i++) {
+        MapElitesDimension d;
+        if (!MapElitesSpeciationStrategy::parse_descriptor(names[i], d.descriptor)) {
+            Log::fatal(
+                "Unknown MAP-Elites descriptor '%s' (hidden_nodes, enabled_nodes, edges, recurrent_edges, weights, "
+                "recurrent_depth, recurrent_share, eval_ms)\n",
+                names[i].c_str()
+            );
+            exit(1);
+        }
+        MapElitesSpeciationStrategy::default_bounds(d.descriptor, d.min_value, d.max_value);
+        if (!mins.empty()) {
+            d.min_value = mins[i];
+        }
+        if (!maxs.empty()) {
+            d.max_value = maxs[i];
+        }
+        d.bins = bins.size() == 1 ? bins[0] : bins[i];
+        dimensions.push_back(d);
+    }
+
+    // Comparability with the island strategy: the same population budget for the mutation-only
+    // start (islands fill by mutation until island_size genomes each), the same mutation rate
+    // (0.70; crossover takes the island strategy's intra + inter share) and the same --num_mutations.
+    int32_t island_size = 0, number_islands = 0;
+    get_argument(arguments, "--island_size", true, island_size);
+    get_argument(arguments, "--number_islands", true, number_islands);
+    int32_t initial_population = island_size * number_islands;
+    get_argument(arguments, "--me_initial_population", false, initial_population);
+    double mutation_rate = 0.70;
+    get_argument(arguments, "--me_mutation_rate", false, mutation_rate);
+    int32_t num_mutations = 1;
+    get_argument(arguments, "--num_mutations", false, num_mutations);
+    int32_t cell_size = 1;
+    get_argument(arguments, "--me_cell_size", false, cell_size);
+
+    vector<string> possible_node_types;
+    get_argument_vector(arguments, "--possible_node_types", false, possible_node_types);
+
+    MapElitesSpeciationStrategy* strategy = new MapElitesSpeciationStrategy(
+        dimensions, cell_size, initial_population, mutation_rate, num_mutations, seed_genome, possible_node_types
+    );
+
     string output_directory = "";
     get_argument(arguments, "--output_directory", false, output_directory);
     strategy->set_log_directory(output_directory);

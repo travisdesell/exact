@@ -16,6 +16,7 @@ using std::vector;
 #include "examm/examm.hxx"
 #include "examm/island_speciation_strategy.hxx"
 #include "examm/neat_speciation_strategy.hxx"
+#include "examm/map_elites_speciation_strategy.hxx"
 #include "examm/som_speciation_strategy.hxx"
 #include "rnn/rnn_genome.hxx"
 #include "time_series/time_series.hxx"
@@ -36,10 +37,14 @@ NeatSpeciationStrategy* generate_neat_speciation_strategy_from_arguments(
 SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     const vector<string>& arguments, RNN_Genome* seed_genome
 );
+MapElitesSpeciationStrategy* generate_map_elites_speciation_strategy_from_arguments(
+    const vector<string>& arguments, RNN_Genome* seed_genome
+);
 
 bool is_island_strategy(string strategy_name);
 bool is_neat_strategy(string strategy_name);
 bool is_som_strategy(string strategy_name);
+bool is_map_elites_strategy(string strategy_name);
 void set_island_transfer_learning_parameters(
     const vector<string>& arguments, IslandSpeciationStrategy* island_strategy
 );

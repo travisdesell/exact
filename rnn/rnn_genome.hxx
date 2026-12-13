@@ -385,6 +385,8 @@ class RNN_Genome {
     friend class IslandSpeciationStrategy;
     friend class NeatSpeciationStrategy;
     friend class SomSpeciationStrategy;
+    friend class MapElitesSpeciationStrategy;
+    friend struct MapElitesGenomeTestAccess;  // rnn_tests/test_map_elites.cxx sets fitness without training
     friend struct SomGenomeTestAccess;  // rnn_tests/test_som_speciation.cxx sets fitness without training
     friend class SomVectorSpace;
     friend class RecDepthFrequencyTable;
