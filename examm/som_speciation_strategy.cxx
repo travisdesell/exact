@@ -1,14 +1,19 @@
 #include "som_speciation_strategy.hxx"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <iomanip>
 #include <sstream>
 using std::ostringstream;
 using std::to_string;
 
 #include "common/files.hxx"
 #include "common/log.hxx"
+#include "genome_metrics.hxx"
+#include "rnn/rnn_edge.hxx"
 #include "rnn/rnn_node_interface.hxx"
+#include "rnn/rnn_recurrent_edge.hxx"
 
 namespace {
 
@@ -16,65 +21,6 @@ typedef std::chrono::steady_clock som_clock;
 
 double seconds_since(som_clock::time_point start) {
     return std::chrono::duration<double>(som_clock::now() - start).count();
-}
-
-const vector<string> size_metric_keys = {
-    "Total_Nodes",
-    "Enabled_Nodes",
-    "Enabled_Hidden_Layer_Nodes",
-    "Disabled_Hidden_Layer_Nodes",
-    "Total_Edges",
-    "Enabled_Edges",
-    "Total_Rec_Edges",
-    "Enabled_Rec_Edges",
-    "Total_Number_of_Hidden_Layer_Weights",
-    "Best_Validation_MSE",
-    "Best_Validation_MAE",
-    "Generation_ID",
-    "Total_Number_Outputs",
-    "Total_Number_Weight",
-    "Total_Number_Enabled_Weight",
-    "Get_Number_Inputs",
-    "Total_Genomes",
-};
-
-void append_genome_metric_values(ostringstream& out, RNN_Genome* g, int32_t total_genomes) {
-    if (g == NULL) {
-        for (size_t i = 0; i < size_metric_keys.size(); i++) {
-            out << "0,";
-        }
-        return;
-    }
-    // Total edge counts are not exposed publicly; log enabled counts in both slots.
-    out << g->get_node_count() << ",";
-    out << g->get_enabled_node_count() << ",";
-    out << g->get_enabled_node_count_hidden_layer() << ",";
-    out << g->get_disabled_node_count_hidden_layer() << ",";
-    out << g->get_enabled_edge_count() << ",";
-    out << g->get_enabled_edge_count() << ",";
-    out << g->get_enabled_recurrent_edge_count() << ",";
-    out << g->get_enabled_recurrent_edge_count() << ",";
-    out << g->get_number_weights_enabled_hidden_layer_node() << ",";
-    out << g->get_best_validation_mse() << ",";
-    out << g->get_best_validation_mae() << ",";
-    out << g->get_generation_id() << ",";
-    out << g->get_number_outputs() << ",";
-    out << g->get_number_weights() << ",";
-    out << g->get_enabled_number_weights() << ",";
-    out << g->get_number_inputs() << ",";
-    out << total_genomes << ",";
-}
-
-void append_node_type_values(ostringstream& out, RNN_Genome* g, const vector<string>& possible_node_types) {
-    for (string node_type : possible_node_types) {
-        int32_t type = node_type_from_string(node_type);
-        if (g == NULL) {
-            out << "0,0,";
-        } else {
-            out << g->get_node_count(type) << ",";
-            out << g->get_all_enabled_node_count(type) << ",";
-        }
-    }
 }
 
 }  // namespace
@@ -118,6 +64,8 @@ SomSpeciationStrategy::SomSpeciationStrategy(
       genome_log(NULL),
       map_log(NULL),
       health_interval(100),
+      viz_directory(""),
+      last_bmu(-1),
       total_migrations(0),
       total_evictions(0),
       total_rejected(0),
@@ -235,11 +183,449 @@ void SomSpeciationStrategy::set_log_directory(const string& dir) {
             (*map_log) << map_log_header() << std::endl;
         }
     }
+
+    viz_directory = dir + "/som_viz";
+    mkpath(viz_directory.c_str(), 0777);
+    write_som_html();
+    write_som_viz();
     Log::info("SOM logs in %s (map health every %d inserts)\n", dir.c_str(), health_interval);
+    Log::info(
+        "SOM live dashboard: %s/som.html  (serve with: cd %s && python3 -m http.server 8765)\n",
+        viz_directory.c_str(), viz_directory.c_str()
+    );
+}
+
+string SomSpeciationStrategy::get_viz_directory() const {
+    return viz_directory;
 }
 
 void SomSpeciationStrategy::set_health_interval(int32_t interval) {
     health_interval = std::max(0, interval);
+}
+
+void SomSpeciationStrategy::write_som_viz() {
+    if (viz_directory.empty()) {
+        return;
+    }
+
+    auto json_escape = [](const string& s) {
+        string out;
+        out.reserve(s.size() + 8);
+        for (char c : s) {
+            switch (c) {
+                case '\\':
+                    out += "\\\\";
+                    break;
+                case '"':
+                    out += "\\\"";
+                    break;
+                case '\n':
+                    out += "\\n";
+                    break;
+                case '\r':
+                    out += "\\r";
+                    break;
+                case '\t':
+                    out += "\\t";
+                    break;
+                default:
+                    out += c;
+            }
+        }
+        return out;
+    };
+
+    auto write_genome_topology_json = [&](ostream& out, RNN_Genome* g) {
+        out << "\"nodes\":[";
+        bool first = true;
+        for (RNN_Node_Interface* node : g->nodes) {
+            if (!first) {
+                out << ",";
+            }
+            first = false;
+            int32_t type = node->get_node_type();
+            string type_name =
+                (type >= 0 && type < NUMBER_NODE_TYPES) ? NODE_TYPES[type] : ("type_" + to_string(type));
+            out << "{\"n\":" << node->get_innovation_number() << ",\"type\":\"" << json_escape(type_name)
+                << "\",\"layer\":" << node->get_layer_type() << ",\"depth\":" << node->get_depth()
+                << ",\"enabled\":" << (node->is_enabled() ? "true" : "false") << "}";
+        }
+        out << "],\"edges\":[";
+        first = true;
+        for (RNN_Edge* edge : g->edges) {
+            if (!first) {
+                out << ",";
+            }
+            first = false;
+            out << "{\"n\":" << edge->get_innovation_number() << ",\"in\":" << edge->get_input_innovation_number()
+                << ",\"on\":" << edge->get_output_innovation_number() << ",\"w\":" << edge->weight
+                << ",\"enabled\":" << (edge->is_enabled() ? "true" : "false") << ",\"recurrent\":false}";
+        }
+        for (RNN_Recurrent_Edge* edge : g->recurrent_edges) {
+            if (!first) {
+                out << ",";
+            }
+            first = false;
+            out << "{\"n\":" << edge->get_innovation_number() << ",\"in\":" << edge->get_input_innovation_number()
+                << ",\"on\":" << edge->get_output_innovation_number() << ",\"w\":" << edge->weight
+                << ",\"enabled\":" << (edge->is_enabled() ? "true" : "false") << ",\"recurrent\":true,\"rd\":"
+                << edge->get_recurrent_depth() << "}";
+        }
+        out << "]";
+    };
+
+    string path = viz_directory + "/som.json";
+    string tmp_path = viz_directory + "/som.json.tmp";
+    ofstream out(tmp_path);
+    if (!out.is_open()) {
+        Log::error("SOM: could not write %s\n", tmp_path.c_str());
+        return;
+    }
+
+    // Niches may still be empty if set_log_directory runs before initialize_population.
+    if (niches.empty() || (int32_t) niches.size() != number_units) {
+        out << "{\"evaluated\":0,\"generated\":0,\"width\":" << grid_width << ",\"height\":" << grid_height
+            << ",\"alpha\":" << learning_rate << ",\"sigma\":" << neighborhood_radius
+            << ",\"last_bmu\":-1,\"best_fitness\":" << EXAMM_MAX_DOUBLE
+            << ",\"node_vector_size\":0,\"edge_vector_size\":0,\"population_size\":" << population_size
+            << ",\"distance\":\"" << SomVectorSpace::distance_mode_name(vector_space.get_distance_mode()) << "\""
+            << ",\"units\":[]}";
+        out.close();
+        std::rename(tmp_path.c_str(), path.c_str());
+        return;
+    }
+
+    double best_fit = get_best_fitness();
+    out << std::setprecision(8);
+    out << "{\"evaluated\":" << evaluated_genomes << ",\"generated\":" << generated_genomes
+        << ",\"width\":" << grid_width << ",\"height\":" << grid_height << ",\"alpha\":" << current_alpha()
+        << ",\"sigma\":" << current_sigma() << ",\"last_bmu\":" << last_bmu << ",\"best_fitness\":" << best_fit
+        << ",\"node_vector_size\":" << vector_space.get_node_vector_size()
+        << ",\"edge_vector_size\":" << vector_space.get_edge_vector_size()
+        << ",\"population_size\":" << population_size << ",\"distance\":\""
+        << SomVectorSpace::distance_mode_name(vector_space.get_distance_mode()) << "\",\"units\":[";
+
+    for (int32_t i = 0; i < number_units; i++) {
+        if (i > 0) {
+            out << ",";
+        }
+        vector<RNN_Genome*> genomes = niches[i] != NULL ? niches[i]->get_genomes() : vector<RNN_Genome*>();
+        double unit_best = niches[i] != NULL ? niches[i]->get_best_fitness() : EXAMM_MAX_DOUBLE;
+        out << "{\"id\":" << i << ",\"row\":" << row_of(i) << ",\"col\":" << col_of(i)
+            << ",\"size\":" << (int32_t) genomes.size() << ",\"capacity\":" << get_unit_capacity(i)
+            << ",\"best_fitness\":" << unit_best << ",\"genomes\":[";
+        for (size_t gi = 0; gi < genomes.size(); gi++) {
+            RNN_Genome* g = genomes[gi];
+            if (gi > 0) {
+                out << ",";
+            }
+            out << "{\"generation_id\":" << g->get_generation_id() << ",\"fitness\":" << g->get_fitness()
+                << ",\"enabled_nodes\":" << g->get_enabled_node_count()
+                << ",\"enabled_edges\":" << g->get_enabled_edge_count()
+                << ",\"enabled_rec_edges\":" << g->get_enabled_recurrent_edge_count()
+                << ",\"weights\":" << g->get_number_weights() << ",\"parents\":[";
+            for (size_t p = 0; p < g->parent_ids.size(); p++) {
+                if (p > 0) {
+                    out << ",";
+                }
+                out << g->parent_ids[p];
+            }
+            out << "],\"hash\":\"" << json_escape(g->get_structural_hash()) << "\",";
+            write_genome_topology_json(out, g);
+            out << "}";
+        }
+        out << "]}";
+    }
+    out << "]}";
+    out.close();
+
+    // Atomic-ish replace so the browser never reads a half-written file.
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        Log::error("SOM: could not replace %s\n", path.c_str());
+    }
+}
+
+void SomSpeciationStrategy::write_som_html() const {
+    if (viz_directory.empty()) {
+        return;
+    }
+    string path = viz_directory + "/som.html";
+    ofstream out(path);
+    if (!out.is_open()) {
+        Log::error("SOM: could not write %s\n", path.c_str());
+        return;
+    }
+
+    out << R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>EXAMM SOM live map</title>
+<style>
+  :root {
+    --bg: #0f1419;
+    --panel: #1a222c;
+    --ink: #e7eef7;
+    --muted: #8b9bb0;
+    --accent: #3dd6c6;
+    --warn: #f0a202;
+    --line: #2a3644;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+    background: radial-gradient(1200px 600px at 10% -10%, #1c2a38, var(--bg));
+    color: var(--ink); min-height: 100vh;
+  }
+  header {
+    display: flex; flex-wrap: wrap; gap: 1rem; align-items: baseline;
+    justify-content: space-between; padding: 1rem 1.25rem; border-bottom: 1px solid var(--line);
+  }
+  h1 { margin: 0; font-size: 1.15rem; letter-spacing: 0.04em; font-weight: 600; }
+  .meta { color: var(--muted); font-size: 0.85rem; display: flex; flex-wrap: wrap; gap: 0.85rem; }
+  .meta strong { color: var(--accent); font-weight: 600; }
+  main {
+    display: grid; grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.1fr);
+    gap: 1rem; padding: 1rem 1.25rem 2rem;
+  }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .panel {
+    background: color-mix(in srgb, var(--panel) 92%, black);
+    border: 1px solid var(--line); border-radius: 12px; padding: 0.9rem;
+  }
+  .panel h2 { margin: 0 0 0.75rem; font-size: 0.95rem; color: var(--muted); font-weight: 600; }
+  #grid {
+    display: grid; gap: 6px; width: 100%; aspect-ratio: 1;
+    max-width: min(70vh, 100%); margin: 0 auto;
+  }
+  .cell {
+    position: relative; border-radius: 8px; border: 1px solid #314054;
+    cursor: pointer; display: flex; flex-direction: column; justify-content: space-between;
+    padding: 0.35rem; min-height: 0; transition: transform 0.12s ease, box-shadow 0.12s ease;
+    background: #15202b;
+  }
+  .cell:hover { transform: translateY(-1px); box-shadow: 0 6px 18px rgba(0,0,0,0.35); }
+  .cell.selected { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .cell.bmu { box-shadow: 0 0 0 2px var(--warn); }
+  .cell .id { font-size: 0.7rem; color: var(--muted); }
+  .cell .size { font-size: 1.05rem; font-weight: 650; }
+  .cell .fit { font-size: 0.68rem; color: #c9d7e8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #status { color: var(--muted); font-size: 0.8rem; margin-top: 0.6rem; text-align: center; }
+  #genome-list { list-style: none; margin: 0; padding: 0; max-height: 28vh; overflow: auto; }
+  #genome-list li {
+    border: 1px solid var(--line); border-radius: 8px; padding: 0.55rem 0.65rem; margin-bottom: 0.45rem;
+    cursor: pointer; background: #121821;
+  }
+  #genome-list li:hover, #genome-list li.active { border-color: var(--accent); }
+  #genome-list .gid { font-weight: 650; }
+  #genome-list .sub { color: var(--muted); font-size: 0.78rem; margin-top: 0.2rem; }
+  #net-wrap {
+    margin-top: 0.75rem; border: 1px solid var(--line); border-radius: 10px;
+    background: #0d1218; min-height: 260px; overflow: auto;
+  }
+  #net-title { margin: 0.75rem 0 0.35rem; font-size: 0.85rem; color: var(--muted); }
+  svg text { fill: #d7e3f2; font-size: 10px; font-family: inherit; }
+</style>
+</head>
+<body>
+<header>
+  <h1>EXAMM SOM map</h1>
+  <div class="meta" id="meta">loading…</div>
+</header>
+<main>
+  <section class="panel">
+    <h2>Self-organizing map</h2>
+    <div id="grid"></div>
+    <div id="status">Polling som.json every 1s</div>
+  </section>
+  <section class="panel">
+    <h2 id="unit-title">Select a unit</h2>
+    <ul id="genome-list"></ul>
+    <div id="net-title">Network</div>
+    <div id="net-wrap"><svg id="net" width="100%" height="320"></svg></div>
+  </section>
+</main>
+<script>
+let data = null;
+let selectedUnit = null;
+let selectedGenome = null;
+const POLL_MS = 1000;
+
+function fmt(x) {
+  if (x === null || x === undefined || Number.isNaN(x)) return "—";
+  if (!Number.isFinite(x)) return "∞";
+  if (Math.abs(x) >= 1e6) return x.toExponential(2);
+  return (Math.round(x * 1e6) / 1e6).toString();
+}
+
+function fitnessColor(fit, best, worst) {
+  if (!Number.isFinite(fit) || fit >= 1e7) return "#15202b";
+  const lo = Number.isFinite(best) ? best : fit;
+  const hi = Number.isFinite(worst) && worst > lo ? worst : lo + 1;
+  const t = Math.max(0, Math.min(1, (fit - lo) / (hi - lo)));
+  // better (low) -> teal, worse -> slate
+  const r = Math.round(21 + t * 40);
+  const g = Math.round(90 - t * 50);
+  const b = Math.round(110 - t * 40);
+  return `rgb(${r},${g},${b})`;
+}
+
+function renderMeta() {
+  if (!data) return;
+  document.getElementById("meta").innerHTML = [
+    `evaluated <strong>${data.evaluated}</strong>`,
+    `generated <strong>${data.generated}</strong>`,
+    `α <strong>${fmt(data.alpha)}</strong>`,
+    `σ <strong>${fmt(data.sigma)}</strong>`,
+    `best <strong>${fmt(data.best_fitness)}</strong>`,
+    `vectors <strong>${data.node_vector_size}+${data.edge_vector_size}</strong>`,
+    `last BMU <strong>${data.last_bmu}</strong>`
+  ].join("");
+}
+
+function renderGrid() {
+  if (!data) return;
+  const grid = document.getElementById("grid");
+  grid.style.gridTemplateColumns = `repeat(${data.width}, 1fr)`;
+  let fits = data.units.map(u => u.best_fitness).filter(f => Number.isFinite(f) && f < 1e7);
+  const best = fits.length ? Math.min(...fits) : 0;
+  const worst = fits.length ? Math.max(...fits) : 1;
+  grid.innerHTML = "";
+  for (const u of data.units) {
+    const cell = document.createElement("button");
+    cell.type = "button";
+    cell.className = "cell";
+    if (selectedUnit === u.id) cell.classList.add("selected");
+    if (data.last_bmu === u.id) cell.classList.add("bmu");
+    cell.style.background = u.size > 0 ? fitnessColor(u.best_fitness, best, worst) : "#10161d";
+    cell.innerHTML = `<div class="id">U${u.id} · (${u.row},${u.col})</div>
+      <div class="size">${u.size}/${u.capacity}</div>
+      <div class="fit">${u.size ? fmt(u.best_fitness) : "empty"}</div>`;
+    cell.onclick = () => { selectedUnit = u.id; selectedGenome = null; renderAll(); };
+    grid.appendChild(cell);
+  }
+}
+
+function renderUnitPanel() {
+  const title = document.getElementById("unit-title");
+  const list = document.getElementById("genome-list");
+  list.innerHTML = "";
+  if (selectedUnit === null || !data) {
+    title.textContent = "Select a unit";
+    drawNetwork(null);
+    return;
+  }
+  const u = data.units.find(x => x.id === selectedUnit);
+  if (!u) return;
+  title.textContent = `Unit ${u.id} (row ${u.row}, col ${u.col}) — ${u.size} genome(s)`;
+  if (!u.genomes.length) {
+    list.innerHTML = `<li><div class="sub">No genomes in this niche yet.</div></li>`;
+    drawNetwork(null);
+    return;
+  }
+  for (const g of u.genomes) {
+    const li = document.createElement("li");
+    if (selectedGenome === g.generation_id) li.classList.add("active");
+    li.innerHTML = `<div class="gid">gen ${g.generation_id} · fitness ${fmt(g.fitness)}</div>
+      <div class="sub">nodes ${g.enabled_nodes} · edges ${g.enabled_edges} · rec ${g.enabled_rec_edges} · weights ${g.weights}
+      · parents [${(g.parents||[]).join(", ")}]</div>`;
+    li.onclick = () => { selectedGenome = g.generation_id; renderAll(); };
+    list.appendChild(li);
+  }
+  const active = u.genomes.find(g => g.generation_id === selectedGenome) || u.genomes[0];
+  selectedGenome = active.generation_id;
+  drawNetwork(active);
+}
+
+function drawNetwork(g) {
+  const svg = document.getElementById("net");
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  document.getElementById("net-title").textContent = g
+    ? `Network · generation ${g.generation_id}`
+    : "Network";
+  if (!g || !g.nodes || !g.nodes.length) return;
+
+  const width = Math.max(480, svg.clientWidth || 480);
+  const height = 320;
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+
+  const layers = {};
+  for (const n of g.nodes) {
+    const key = n.depth;
+    if (!layers[key]) layers[key] = [];
+    layers[key].push(n);
+  }
+  const depths = Object.keys(layers).map(Number).sort((a,b)=>a-b);
+  const pos = {};
+  depths.forEach((d, di) => {
+    const col = layers[d];
+    col.forEach((n, ni) => {
+      const x = 60 + di * ((width - 120) / Math.max(1, depths.length - 1 || 1));
+      const y = 40 + ni * ((height - 80) / Math.max(1, col.length - 1 || 1));
+      pos[n.n] = {x, y, n};
+    });
+  });
+
+  const ns = "http://www.w3.org/2000/svg";
+  for (const e of (g.edges || [])) {
+    if (!e.enabled) continue;
+    const a = pos[e.in], b = pos[e.on];
+    if (!a || !b) continue;
+    const line = document.createElementNS(ns, "line");
+    line.setAttribute("x1", a.x); line.setAttribute("y1", a.y);
+    line.setAttribute("x2", b.x); line.setAttribute("y2", b.y);
+    line.setAttribute("stroke", e.recurrent ? "#f0a202" : "#5f7f9c");
+    line.setAttribute("stroke-width", e.recurrent ? 1.5 : 1.2);
+    if (e.recurrent) line.setAttribute("stroke-dasharray", "4 3");
+    line.setAttribute("opacity", "0.85");
+    svg.appendChild(line);
+  }
+  for (const n of g.nodes) {
+    const p = pos[n.n];
+    if (!p) continue;
+    const c = document.createElementNS(ns, "circle");
+    c.setAttribute("cx", p.x); c.setAttribute("cy", p.y); c.setAttribute("r", 12);
+    const fill = n.layer === 0 ? "#3dd6c6" : (n.layer === 2 ? "#7aa2ff" : "#c4d0de");
+    c.setAttribute("fill", n.enabled ? fill : "#334155");
+    c.setAttribute("stroke", "#0b1016");
+    c.setAttribute("stroke-width", "1.5");
+    svg.appendChild(c);
+    const t = document.createElementNS(ns, "text");
+    t.setAttribute("x", p.x); t.setAttribute("y", p.y + 22);
+    t.setAttribute("text-anchor", "middle");
+    t.textContent = `${n.n}:${n.type}`;
+    svg.appendChild(t);
+  }
+}
+
+function renderAll() {
+  renderMeta();
+  renderGrid();
+  renderUnitPanel();
+}
+
+async function poll() {
+  try {
+    const res = await fetch("som.json?ts=" + Date.now(), {cache: "no-store"});
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    data = await res.json();
+    document.getElementById("status").textContent =
+      `Updated · evaluated ${data.evaluated} · ${new Date().toLocaleTimeString()}`;
+    renderAll();
+  } catch (err) {
+    document.getElementById("status").textContent =
+      `Waiting for som.json (${err.message}). Serve this folder over HTTP if needed.`;
+  }
+}
+
+poll();
+setInterval(poll, POLL_MS);
+</script>
+</body>
+</html>
+)HTML";
+    out.close();
 }
 
 int32_t SomSpeciationStrategy::get_total_migrations() const {
@@ -509,6 +895,23 @@ void SomSpeciationStrategy::initialize_population(function<void(int32_t, RNN_Gen
 void SomSpeciationStrategy::set_node_block_weight(double mu) {
     vector_space.set_node_block_weight(mu);
     Log::info("SOM node-block weight mu=%f\n", mu);
+}
+
+void SomSpeciationStrategy::set_distance_mode(SomDistanceMode mode) {
+    if (population_initialized) {
+        Log::warning("SOM distance mode set after the population was initialised; ignored\n");
+        return;
+    }
+    if (!vector_space.set_distance_mode(mode)) {
+        return;
+    }
+    Log::info("SOM distance mode: %s\n", SomVectorSpace::distance_mode_name(mode));
+    if (mode != SOM_DISTANCE_SCALED && vector_space.get_node_block_weight() != 1.0) {
+        Log::warning(
+            "SOM node-block weight mu=%f is only used by the scaled distance; ignored under '%s'\n",
+            vector_space.get_node_block_weight(), SomVectorSpace::distance_mode_name(mode)
+        );
+    }
 }
 
 void SomSpeciationStrategy::set_population_size(int32_t n) {
@@ -830,9 +1233,9 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
 
     int32_t bmu = find_bmu(node_vector, edge_vector);
     // Both blocks separately, so the node-block weight mu can be chosen from runs.
-    double bmu_node_distance = vector_space.node_block_distance(units[bmu].node_vector, node_vector);
-    double bmu_edge_distance = SomVectorSpace::euclidean(units[bmu].edge_vector, edge_vector);
-    double bmu_distance = vector_space.get_node_block_weight() * bmu_node_distance + bmu_edge_distance;
+    double bmu_node_distance = vector_space.node_distance(units[bmu].node_vector, node_vector);
+    double bmu_edge_distance = vector_space.edge_distance(units[bmu].edge_vector, edge_vector);
+    double bmu_distance = vector_space.combine(bmu_node_distance, bmu_edge_distance);
 
     update_neighborhood(bmu, node_vector, edge_vector);
     double insert_seconds = seconds_since(som_started);
@@ -943,6 +1346,11 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
 
     if (map_log != NULL && health_interval > 0 && evaluated_genomes % health_interval == 0) {
         write_map_health();
+    }
+
+    last_bmu = bmu;
+    if (!viz_directory.empty()) {
+        write_som_viz();
     }
 
     if (insert_position == 0) {
@@ -1218,87 +1626,17 @@ string SomSpeciationStrategy::get_strategy_information_values() const {
 string SomSpeciationStrategy::get_size_information_headers() {
     string header;
     for (int32_t i = 0; i < number_units; i++) {
-        for (const string& key : size_metric_keys) {
-            header.append("Unit_" + to_string(i) + "_" + key + ",");
-        }
-        for (const string& node_type : possible_node_types) {
-            header.append("Unit_" + to_string(i) + "_NodeType_" + node_type + "_Total,");
-            header.append("Unit_" + to_string(i) + "_NodeType_" + node_type + "_Enabled,");
-        }
-        for (const string& key : size_metric_keys) {
-            header.append("Unit_" + to_string(i) + "_Best_Genome_" + key + ",");
-        }
-        for (const string& node_type : possible_node_types) {
-            header.append("Unit_" + to_string(i) + "_Best_Genome_NodeType_" + node_type + "_Total,");
-            header.append("Unit_" + to_string(i) + "_Best_Genome_NodeType_" + node_type + "_Enabled,");
-        }
+        append_genome_metric_headers(header, "Unit_" + to_string(i) + "_", possible_node_types);
+        append_genome_metric_headers(header, "Unit_" + to_string(i) + "_Best_Genome_", possible_node_types);
     }
-    for (const string& key : size_metric_keys) {
-        header.append("Global_Best_Genome_" + key + ",");
-    }
-    for (const string& node_type : possible_node_types) {
-        header.append("Global_Best_Genome_NodeType_" + node_type + "_Total,");
-        header.append("Global_Best_Genome_NodeType_" + node_type + "_Enabled,");
-    }
+    append_genome_metric_headers(header, "Global_Best_Genome_", possible_node_types);
     return header;
 }
 
 string SomSpeciationStrategy::get_size_information_values() {
     ostringstream out;
     for (int32_t i = 0; i < number_units; i++) {
-        vector<RNN_Genome*> genomes = niches[i]->get_genomes();
-        int32_t total_node_count = 0;
-        int32_t enabled_node_count = 0;
-        int32_t enabled_hidden = 0;
-        int32_t disabled_hidden = 0;
-        int32_t total_edges = 0;
-        int32_t enabled_edges = 0;
-        int32_t total_rec = 0;
-        int32_t enabled_rec = 0;
-        int32_t hidden_weights = 0;
-        int32_t total_outputs = 0;
-        int32_t total_weights = 0;
-        int32_t enabled_weights = 0;
-        int32_t total_inputs = 0;
-        int32_t generation_id = -1;
-        double best_mse = -1;
-        double best_mae = -1;
-
-        for (RNN_Genome* g : genomes) {
-            total_node_count += g->get_node_count();
-            enabled_node_count += g->get_enabled_node_count();
-            enabled_hidden += g->get_enabled_node_count_hidden_layer();
-            disabled_hidden += g->get_disabled_node_count_hidden_layer();
-            enabled_edges += g->get_enabled_edge_count();
-            total_edges += g->get_enabled_edge_count();
-            enabled_rec += g->get_enabled_recurrent_edge_count();
-            total_rec += g->get_enabled_recurrent_edge_count();
-            hidden_weights += g->get_number_weights_enabled_hidden_layer_node();
-            best_mse = g->get_best_validation_mse();
-            best_mae = g->get_best_validation_mae();
-            generation_id = g->get_generation_id();
-            total_outputs += g->get_number_outputs();
-            total_weights += g->get_number_weights();
-            enabled_weights += g->get_enabled_number_weights();
-            total_inputs += g->get_number_inputs();
-        }
-
-        out << total_node_count << "," << enabled_node_count << "," << enabled_hidden << "," << disabled_hidden << ","
-            << total_edges << "," << enabled_edges << "," << total_rec << "," << enabled_rec << "," << hidden_weights
-            << "," << best_mse << "," << best_mae << "," << generation_id << "," << total_outputs << ","
-            << total_weights << "," << enabled_weights << "," << total_inputs << "," << genomes.size() << ",";
-
-        for (string node_type : possible_node_types) {
-            int32_t type = node_type_from_string(node_type);
-            int32_t total = 0;
-            int32_t enabled = 0;
-            for (RNN_Genome* g : genomes) {
-                total += g->get_node_count(type);
-                enabled += g->get_all_enabled_node_count(type);
-            }
-            out << total << "," << enabled << ",";
-        }
-
+        append_group_metric_values(out, niches[i]->get_genomes(), possible_node_types);
         RNN_Genome* best = niches[i]->get_best_genome();
         append_genome_metric_values(out, best, best == NULL ? 0 : 1);
         append_node_type_values(out, best, possible_node_types);
@@ -1312,13 +1650,7 @@ string SomSpeciationStrategy::get_size_information_values() {
 string SomSpeciationStrategy::get_best_genome_size_information_headers() {
     string header;
     for (int32_t i = 0; i < number_units; i++) {
-        for (const string& key : size_metric_keys) {
-            header.append("Unit_" + to_string(i) + "_Best_Genome_" + key + ",");
-        }
-        for (const string& node_type : possible_node_types) {
-            header.append("Unit_" + to_string(i) + "_Best_Genome_NodeType_" + node_type + "_Total,");
-            header.append("Unit_" + to_string(i) + "_Best_Genome_NodeType_" + node_type + "_Enabled,");
-        }
+        append_genome_metric_headers(header, "Unit_" + to_string(i) + "_Best_Genome_", possible_node_types);
     }
     return header;
 }
@@ -1335,13 +1667,7 @@ string SomSpeciationStrategy::get_best_genome_size_information_values() {
 
 string SomSpeciationStrategy::get_global_best_genome_size_information_headers() {
     string header;
-    for (const string& key : size_metric_keys) {
-        header.append("Global_Best_Genome_" + key + ",");
-    }
-    for (const string& node_type : possible_node_types) {
-        header.append("Global_Best_Genome_NodeType_" + node_type + "_Total,");
-        header.append("Global_Best_Genome_NodeType_" + node_type + "_Enabled,");
-    }
+    append_genome_metric_headers(header, "Global_Best_Genome_", possible_node_types);
     return header;
 }
 
@@ -1354,13 +1680,7 @@ string SomSpeciationStrategy::get_global_best_genome_size_information_values() {
 
 string SomSpeciationStrategy::generate_genome_size_headers() {
     string header = "Generated_Genomes,";
-    for (const string& key : size_metric_keys) {
-        header.append("Generated_Genome_" + key + ",");
-    }
-    for (const string& node_type : possible_node_types) {
-        header.append("Generated_Genome_NodeType_" + node_type + "_Total,");
-        header.append("Generated_Genome_NodeType_" + node_type + "_Enabled,");
-    }
+    append_genome_metric_headers(header, "Generated_Genome_", possible_node_types);
     return header;
 }
 

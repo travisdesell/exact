@@ -65,6 +65,7 @@ class RNN_Edge {
     friend class RNN;
     friend class EXAMM;
     friend class SomVectorSpace;
+    friend class SomSpeciationStrategy;
 };
 
 struct sort_RNN_Edges_by_depth {

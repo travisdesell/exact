@@ -209,6 +209,144 @@ static void test_node_weight_normalisation() {
     check(std::fabs(space.distance(node_a, edge_a, node_b, edge_b) - (2.0 * 1.0 + 5.0)) < 1e-12, "mu weights the node block only");
 }
 
+static void encode_in_mode(
+    SomDistanceMode mode, RNN_Genome* g1, RNN_Genome* g2, SomVectorSpace& space, vector<SomUnit>& units,
+    vector<double>& n1, vector<double>& e1, vector<double>& n2, vector<double>& e2
+) {
+    space = SomVectorSpace();
+    check(space.set_distance_mode(mode), string("empty catalog accepts mode ") + SomVectorSpace::distance_mode_name(mode));
+    units.assign(1, SomUnit());
+    space.expand_from_genome(g1, units);
+    space.expand_from_genome(g2, units);
+    space.encode_genome(g1, n1, e1);
+    space.encode_genome(g2, n2, e2);
+}
+
+static vector<double> concat(const vector<double>& a, const vector<double>& b) {
+    vector<double> out = a;
+    out.insert(out.end(), b.begin(), b.end());
+    return out;
+}
+
+static void test_distance_modes() {
+    print_stage_header("Distance modes: scaled / raw / inclusion");
+
+    // Names round-trip; anything else is rejected.
+    SomDistanceMode parsed = SOM_DISTANCE_SCALED;
+    check(SomVectorSpace::parse_distance_mode("raw", parsed) && parsed == SOM_DISTANCE_RAW, "parse 'raw'");
+    check(SomVectorSpace::parse_distance_mode("inclusion", parsed) && parsed == SOM_DISTANCE_INCLUSION, "parse 'inclusion'");
+    check(SomVectorSpace::parse_distance_mode("scaled", parsed) && parsed == SOM_DISTANCE_SCALED, "parse 'scaled'");
+    check(!SomVectorSpace::parse_distance_mode("hamming", parsed) && parsed == SOM_DISTANCE_SCALED, "unknown name rejected, mode unchanged");
+    check(SomVectorSpace().get_distance_mode() == SOM_DISTANCE_SCALED, "default mode is scaled");
+
+    // Hand-made vectors, empty catalog: node 1 apart, edges 5 apart.
+    vector<double> node_a = {0.0}, node_b = {1.0}, edge_a = {0.0, 0.0}, edge_b = {3.0, 4.0};
+    SomVectorSpace scaled_space, raw_space;
+    raw_space.set_distance_mode(SOM_DISTANCE_RAW);
+    scaled_space.set_node_block_weight(2.0);
+    raw_space.set_node_block_weight(2.0);
+    check(std::fabs(scaled_space.distance(node_a, edge_a, node_b, edge_b) - (2.0 * 1.0 + 5.0)) < 1e-12, "scaled: mu * node + edge");
+    check(std::fabs(raw_space.distance(node_a, edge_a, node_b, edge_b) - std::sqrt(1.0 + 25.0)) < 1e-12, "raw: L2 of concatenation, mu ignored");
+
+    // An LSTM seed: hidden nodes are gated (several weights each).
+    WeightRules* weight_rules = new WeightRules();
+    vector<string> inputs = {"in1"};
+    vector<string> outputs = {"out1"};
+    RNN_Genome* g1 = create_lstm(inputs, /*hidden_layers*/ 1, /*hidden_nodes*/ 2, outputs, /*max_rec_depth*/ 1, weight_rules);
+    g1->initialize_randomly();
+    RNN_Genome* g2 = g1->copy();
+
+    SomVectorSpace space;
+    vector<SomUnit> units;
+    vector<double> n1, e1, n2, e2;
+
+    // --- Layouts ---
+    encode_in_mode(SOM_DISTANCE_RAW, g1, g2, space, units, n1, e1, n2, e2);
+    size_t weight_layout_nodes = space.get_node_vector_size();
+
+    // Find a gated node from the catalog's weight counts.
+    int32_t gated_innov = -1, gated_weights = 0;
+    int32_t enabled_nodes = g1->get_enabled_node_count();
+    for (size_t i = 0; i < space.get_node_innovations().size(); i++) {
+        if (space.get_node_weight_counts()[i] > 1 && gated_innov < 0) {
+            gated_innov = space.get_node_innovations()[i];
+            gated_weights = space.get_node_weight_counts()[i];
+        }
+    }
+    Log::info("LSTM seed: %d nodes, gated node %d has %d weights\n", g1->get_node_count(), gated_innov, gated_weights);
+    check(gated_innov >= 0, "LSTM seed has a gated node");
+    check(weight_layout_nodes > space.get_node_innovations().size(), "weight layout: gated nodes take several slots");
+    check(!space.set_distance_mode(SOM_DISTANCE_INCLUSION) && space.get_distance_mode() == SOM_DISTANCE_RAW,
+          "mode change refused once the catalog holds innovations");
+
+    encode_in_mode(SOM_DISTANCE_INCLUSION, g1, g2, space, units, n1, e1, n2, e2);
+    Log::info("inclusion node_vector=%s\n", format_vector(n1).c_str());
+    Log::info("inclusion edge_vector=%s\n", format_vector(e1).c_str());
+    check(space.get_node_vector_size() == space.get_node_innovations().size(), "inclusion: one node slot per node innovation");
+    check(space.get_edge_vector_size() == space.get_edge_innovations().size(), "inclusion: one edge slot per edge innovation");
+    check(units[0].node_vector.size() == space.get_node_vector_size(), "inclusion: units sized to the 1-slot layout");
+    int32_t ones = 0;
+    bool binary = true;
+    for (double v : concat(n1, e1)) {
+        binary = binary && (v == 0.0 || v == 1.0);
+    }
+    for (double v : n1) {
+        ones += v == 1.0 ? 1 : 0;
+    }
+    check(binary, "inclusion: every entry is 0 or 1");
+    check(ones == enabled_nodes, "inclusion: one 1 per enabled node");
+    check(space.distance(n1, e1, n2, e2) == 0.0, "inclusion: identical genomes at distance 0");
+
+    // --- Same structure, different weights ---
+    vector<double> params;
+    g2->get_weights(params);
+    for (double& p : params) {
+        p += 0.5;
+    }
+    g2->set_weights(params);
+
+    encode_in_mode(SOM_DISTANCE_INCLUSION, g1, g2, space, units, n1, e1, n2, e2);
+    check(space.distance(n1, e1, n2, e2) == 0.0, "inclusion: weight-only change gives distance 0");
+
+    encode_in_mode(SOM_DISTANCE_RAW, g1, g2, space, units, n1, e1, n2, e2);
+    double raw_d = space.distance(n1, e1, n2, e2);
+    double raw_expected = SomVectorSpace::euclidean(concat(n1, e1), concat(n2, e2));
+    Log::info("raw distance after weight change = %f\n", raw_d);
+    check(raw_d > 0.0, "raw: weight-only change gives nonzero distance");
+    check(std::fabs(raw_d - raw_expected) < 1e-9, "raw: equals L2 over concatenated node+edge weights");
+    check(std::fabs(space.combine(space.node_distance(n1, n2), space.edge_distance(e1, e2)) - raw_d) < 1e-9,
+          "raw: logged components combine to the distance");
+
+    encode_in_mode(SOM_DISTANCE_SCALED, g1, g2, space, units, n1, e1, n2, e2);
+    double scaled_d = space.distance(n1, e1, n2, e2);
+    double scaled_expected = space.node_block_distance(n1, n2) + SomVectorSpace::euclidean(e1, e2);
+    Log::info("scaled distance after weight change = %f\n", scaled_d);
+    check(std::fabs(scaled_d - scaled_expected) < 1e-9, "scaled: unchanged formula, node_block_distance + edge L2 (mu = 1)");
+    check(space.node_distance(n1, n2) < SomVectorSpace::euclidean(n1, n2), "scaled: node block smaller than raw L2 when gated nodes differ");
+
+    // --- Disable the gated node on g2 only ---
+    check(g2->set_node_enabled(gated_innov, false), "disabled the gated node on genome2");
+    encode_in_mode(SOM_DISTANCE_INCLUSION, g1, g2, space, units, n1, e1, n2, e2);
+    double incl_d = space.distance(n1, e1, n2, e2);
+    Log::info("inclusion distance after disabling one gated node = %f\n", incl_d);
+    check(std::fabs(incl_d - 1.0) < 1e-12, "inclusion: one gated node disabled gives distance 1 (counts once, not per weight)");
+
+    // --- Compress in inclusion mode drops one slot per removed node ---
+    check(g1->set_node_enabled(gated_innov, false), "disabled the gated node on genome1 too");
+    size_t before = space.get_node_vector_size();
+    vector<RNN_Genome*> living = {g1, g2};
+    check(space.compress(living, units), "inclusion: compress removes the node disabled everywhere");
+    check(space.get_node_vector_size() == before - 1, "inclusion: compress removes exactly one slot");
+    check(units[0].node_vector.size() == space.get_node_vector_size(), "inclusion: units match after compress");
+    space.encode_genome(g1, n1, e1);
+    space.encode_genome(g2, n2, e2);
+    check(space.distance(n1, e1, n2, e2) == 0.0, "inclusion: same structure again after both disable");
+
+    delete g1;
+    delete g2;
+    delete weight_rules;
+}
+
 static EXAMM* make_examm(RNN_Genome* seed_genome, WeightRules* weight_rules, GenomeProperty* genome_property) {
     vector<string> possible_node_types = {"simple"};
 
@@ -534,6 +672,7 @@ int main(int argc, char** argv) {
     test_som_unit_methods();
     test_euclidean_distance();
     test_node_weight_normalisation();
+    test_distance_modes();
     test_genome_scenario();
 
     Log::info("\n========== SUMMARY: %d passed, %d failed ==========\n", g_pass, g_fail);

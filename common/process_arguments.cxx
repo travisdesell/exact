@@ -308,6 +308,17 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     get_argument(arguments, "--som_node_block_weight", false, node_block_weight);
     strategy->set_node_block_weight(node_block_weight);
 
+    // Descriptor distance (D3): scaled (per-node normalised weights, mu), raw (plain L2 over all
+    // weights) or inclusion (L2 over 0/1 presence of each node and edge innovation).
+    string distance_name = "scaled";
+    get_argument(arguments, "--som_distance", false, distance_name);
+    SomDistanceMode distance_mode = SOM_DISTANCE_SCALED;
+    if (!SomVectorSpace::parse_distance_mode(distance_name, distance_mode)) {
+        Log::fatal("--som_distance must be 'scaled', 'raw' or 'inclusion' (got %s)\n", distance_name.c_str());
+        exit(1);
+    }
+    strategy->set_distance_mode(distance_mode);
+
     // Prototype init: seed encoding + U(-noise, noise) from a SOM-only stream (G6, D13).
     double init_noise = 0.1;
     get_argument(arguments, "--som_init_noise", false, init_noise);

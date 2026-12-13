@@ -74,6 +74,7 @@ class RNN_Recurrent_Edge {
     friend class EXAMM;
     friend class RecDepthFrequencyTable;
     friend class SomVectorSpace;
+    friend class SomSpeciationStrategy;
 };
 
 struct sort_RNN_Recurrent_Edges_by_depth {

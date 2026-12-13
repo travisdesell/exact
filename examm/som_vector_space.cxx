@@ -10,7 +10,56 @@
 #include "rnn/rnn_node_interface.hxx"
 #include "rnn/rnn_recurrent_edge.hxx"
 
-SomVectorSpace::SomVectorSpace() : node_vector_size(0), edge_vector_size(0), node_block_weight(1.0) {
+SomVectorSpace::SomVectorSpace()
+    : node_vector_size(0), edge_vector_size(0), node_block_weight(1.0), distance_mode(SOM_DISTANCE_SCALED) {
+}
+
+bool SomVectorSpace::set_distance_mode(SomDistanceMode mode) {
+    if (mode == distance_mode) {
+        return true;
+    }
+    if (!node_innovations.empty() || !edge_innovations.empty()) {
+        Log::error(
+            "SomVectorSpace::set_distance_mode: catalog already holds innovations; staying with '%s'\n",
+            distance_mode_name(distance_mode)
+        );
+        return false;
+    }
+    distance_mode = mode;
+    return true;
+}
+
+SomDistanceMode SomVectorSpace::get_distance_mode() const {
+    return distance_mode;
+}
+
+const char* SomVectorSpace::distance_mode_name(SomDistanceMode mode) {
+    switch (mode) {
+        case SOM_DISTANCE_SCALED:
+            return "scaled";
+        case SOM_DISTANCE_RAW:
+            return "raw";
+        case SOM_DISTANCE_INCLUSION:
+            return "inclusion";
+    }
+    return "unknown";
+}
+
+bool SomVectorSpace::parse_distance_mode(const string& name, SomDistanceMode& mode) {
+    if (name == "scaled") {
+        mode = SOM_DISTANCE_SCALED;
+    } else if (name == "raw") {
+        mode = SOM_DISTANCE_RAW;
+    } else if (name == "inclusion") {
+        mode = SOM_DISTANCE_INCLUSION;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+int32_t SomVectorSpace::node_slot_width(int32_t catalog_index) const {
+    return distance_mode == SOM_DISTANCE_INCLUSION ? 1 : node_weight_counts[catalog_index];
 }
 
 void SomVectorSpace::set_node_block_weight(double mu) {
@@ -37,10 +86,14 @@ const vector<int32_t>& SomVectorSpace::get_edge_innovations() const {
     return edge_innovations;
 }
 
+const vector<int32_t>& SomVectorSpace::get_node_weight_counts() const {
+    return node_weight_counts;
+}
+
 void SomVectorSpace::recompute_sizes() {
     node_vector_size = 0;
-    for (int32_t count : node_weight_counts) {
-        node_vector_size += (size_t) count;
+    for (size_t i = 0; i < node_weight_counts.size(); i++) {
+        node_vector_size += (size_t) node_slot_width((int32_t) i);
     }
     edge_vector_size = edge_innovations.size();  // one weight per edge innovation
 }
@@ -48,7 +101,7 @@ void SomVectorSpace::recompute_sizes() {
 size_t SomVectorSpace::node_offset(int32_t catalog_index) const {
     size_t offset = 0;
     for (int32_t i = 0; i < catalog_index; i++) {
-        offset += (size_t) node_weight_counts[i];
+        offset += (size_t) node_slot_width(i);
     }
     return offset;
 }
@@ -70,10 +123,11 @@ bool SomVectorSpace::expand_from_genome(RNN_Genome* genome, vector<SomUnit>& uni
         node_index[innov] = (int32_t) node_innovations.size();
         node_innovations.push_back(innov);
         node_weight_counts.push_back(weight_count);
-        node_vector_size += (size_t) weight_count;
+        int32_t width = node_slot_width((int32_t) node_innovations.size() - 1);
+        node_vector_size += (size_t) width;
 
         for (SomUnit& unit : units) {
-            unit.append_node_zeros(weight_count);
+            unit.append_node_zeros(width);
         }
         grew = true;
     }
@@ -113,13 +167,18 @@ void SomVectorSpace::encode_genome(
         node_by_innov[node->get_innovation_number()] = node;
     }
 
+    const bool inclusion = distance_mode == SOM_DISTANCE_INCLUSION;
+
     size_t offset = 0;
     for (size_t i = 0; i < node_innovations.size(); i++) {
         int32_t innov = node_innovations[i];
         int32_t weight_count = node_weight_counts[i];
+        int32_t width = node_slot_width((int32_t) i);
 
         auto it = node_by_innov.find(innov);
-        if (it != node_by_innov.end() && it->second->is_enabled()) {
+        if (it != node_by_innov.end() && it->second->is_enabled() && inclusion) {
+            node_vector[offset] = 1.0;
+        } else if (it != node_by_innov.end() && it->second->is_enabled()) {
             vector<double> weights;
             it->second->get_weights(weights);
             if ((int32_t) weights.size() != weight_count) {
@@ -134,7 +193,7 @@ void SomVectorSpace::encode_genome(
             }
         }
         // else: leave zeros (missing or disabled)
-        offset += (size_t) weight_count;
+        offset += (size_t) width;
     }
 
     map<int32_t, double> edge_weight_by_innov;
@@ -158,7 +217,7 @@ void SomVectorSpace::encode_genome(
     for (size_t i = 0; i < edge_innovations.size(); i++) {
         int32_t innov = edge_innovations[i];
         if (enabled_edges.find(innov) != enabled_edges.end()) {
-            edge_vector[i] = edge_weight_by_innov[innov];
+            edge_vector[i] = inclusion ? 1.0 : edge_weight_by_innov[innov];
         }
         // else: leave 0 (missing or disabled)
     }
@@ -203,7 +262,7 @@ bool SomVectorSpace::compress(const vector<RNN_Genome*>& genomes, vector<SomUnit
         }
 
         size_t offset = node_offset(i);
-        size_t count = (size_t) node_weight_counts[i];
+        size_t count = (size_t) node_slot_width(i);
         for (SomUnit& unit : units) {
             unit.erase_node_slice(offset, count);
         }
@@ -303,7 +362,26 @@ double SomVectorSpace::distance(
     const vector<double>& node_a, const vector<double>& edge_a, const vector<double>& node_b,
     const vector<double>& edge_b
 ) const {
-    return node_block_weight * node_block_distance(node_a, node_b) + euclidean(edge_a, edge_b);
+    return combine(node_distance(node_a, node_b), edge_distance(edge_a, edge_b));
+}
+
+double SomVectorSpace::node_distance(const vector<double>& node_a, const vector<double>& node_b) const {
+    if (distance_mode == SOM_DISTANCE_SCALED) {
+        return node_block_distance(node_a, node_b);
+    }
+    return euclidean(node_a, node_b);
+}
+
+double SomVectorSpace::edge_distance(const vector<double>& edge_a, const vector<double>& edge_b) const {
+    return euclidean(edge_a, edge_b);
+}
+
+double SomVectorSpace::combine(double node_component, double edge_component) const {
+    if (distance_mode == SOM_DISTANCE_SCALED) {
+        return node_block_weight * node_component + edge_component;
+    }
+    // Both blocks are plain L2, so this is the L2 of the concatenated vector.
+    return std::sqrt(node_component * node_component + edge_component * edge_component);
 }
 
 double SomVectorSpace::distance(

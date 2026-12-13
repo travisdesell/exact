@@ -131,6 +131,12 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     int32_t health_interval;  // write a map health row every this many inserts (0 = never)
     map<int32_t, SomGenerationRecord> pending;  // generation id -> how it was bred, until inserted
 
+    // Live SOM dashboard under <log_dir>/som_viz/ (som.html + som.json rewritten every insert).
+    string viz_directory;
+    int32_t last_bmu;
+    void write_som_html() const;
+    void write_som_viz();
+
     // Insert outcomes: cumulative, and since the last map health row.
     int32_t total_migrations;  // BMU differs from the unit the child was bred for
     int32_t total_evictions;   // inserting pushed another genome out of its unit
@@ -215,8 +221,15 @@ class SomSpeciationStrategy : public SpeciationStrategy {
         double _radius_decay, int32_t _compress_interval, const vector<string>& _possible_node_types
     );
 
-    /** Weight mu on the normalised node block against the edge block (default 1.0). */
+    /** Weight mu on the normalised node block against the edge block (default 1.0, scaled only). */
     void set_node_block_weight(double mu);
+
+    /**
+     * Descriptor encoding and distance (--som_distance): scaled (default), raw or inclusion;
+     * see SomDistanceMode. Must be called before initialize_population(); later calls are
+     * ignored with a warning.
+     */
+    void set_distance_mode(SomDistanceMode mode);
 
     /**
      * Prototype initialisation: seed encoding plus U(-noise, noise) per entry, drawn from
@@ -260,8 +273,13 @@ class SomSpeciationStrategy : public SpeciationStrategy {
      * G13, G14: write som_genome_log.csv (one row per insert) and som_map_log.csv (one row
      * every health_interval inserts) into dir, which is created if missing. Without this
      * call no CSV is written.
+     *
+     * Also creates dir/som_viz/som.html (static dashboard) and rewrites dir/som_viz/som.json
+     * on every insert so the map can be watched live in a browser.
      */
     void set_log_directory(const string& dir);
+    /** Directory of the live dashboard, or empty if logging was never enabled. */
+    string get_viz_directory() const;
     /** Inserts between map health rows (default 100; 0 switches the rows off). */
     void set_health_interval(int32_t interval);
 

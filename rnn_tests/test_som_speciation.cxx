@@ -545,6 +545,13 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
     s->set_health_interval(interval);
     string dir = output_directory + "/som_logging_test";
     s->set_log_directory(dir);
+    check(!s->get_viz_directory().empty(), "live viz directory is set");
+    {
+        std::ifstream html(s->get_viz_directory() + "/som.html");
+        std::ifstream json(s->get_viz_directory() + "/som.json");
+        check(html.good(), "som_viz/som.html written when logging starts");
+        check(json.good(), "som_viz/som.json written when logging starts");
+    }
     EXAMM* examm = new EXAMM(
         capacity, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0,
         0.0, 0
@@ -578,6 +585,18 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
         SomGenomeTestAccess::set_fitness(g, 1.0 + unit(eval_generator));
         s->insert_genome(g);
         delete g;
+    }
+
+    {
+        std::ifstream json(s->get_viz_directory() + "/som.json");
+        std::stringstream buffer;
+        buffer << json.rdbuf();
+        string body = buffer.str();
+        check(body.find("\"evaluated\":" + std::to_string(total)) != string::npos,
+              "som.json tracks evaluated count after inserts");
+        check(body.find("\"genomes\":[") != string::npos, "som.json includes niche genomes for click-through");
+        check(body.find("\"nodes\":[") != string::npos, "som.json includes NN topology for the unit panel");
+        check(body.find("\"last_bmu\":") != string::npos, "som.json records the latest BMU");
     }
 
     // ---- genome log ----
