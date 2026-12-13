@@ -65,7 +65,7 @@ SomSpeciationStrategy::SomSpeciationStrategy(
       map_log(NULL),
       health_interval(100),
       viz_directory(""),
-      viz_interval(1),
+      viz_interval(0),
       last_bmu(-1),
       total_migrations(0),
       total_evictions(0),

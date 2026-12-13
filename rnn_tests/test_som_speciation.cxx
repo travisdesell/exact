@@ -543,6 +543,7 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
         new SomSpeciationStrategy(2, 2, capacity, 0.5, 0.25, 0.25, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
     s->set_parent_selection(1, SOM_PARTNER_RANDOM, true);
     s->set_health_interval(interval);
+    s->set_viz_interval(1);  // the dashboard is off by default
     string dir = output_directory + "/som_logging_test";
     s->set_log_directory(dir);
     check(!s->get_viz_directory().empty(), "live viz directory is set");
@@ -777,7 +778,7 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
     delete examm;
 }
 
-// --som_viz_interval: 0 writes no dashboard at all; N rewrites som.json every N inserts.
+// --som_viz_interval: off by default; 0 writes no dashboard at all; N rewrites som.json every N inserts.
 static int32_t run_viz_inserts(RNN_Genome* seed, int32_t viz_interval, const string& dir, int32_t total) {
     vector<string> types = {"simple"};
     WeightRules* weight_rules = new WeightRules();
@@ -785,7 +786,9 @@ static int32_t run_viz_inserts(RNN_Genome* seed, int32_t viz_interval, const str
     genome_property->set_bp_iterations(1);
     SomSpeciationStrategy* s =
         new SomSpeciationStrategy(2, 2, 3, 0.5, 0.25, 0.25, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
-    s->set_viz_interval(viz_interval);
+    if (viz_interval >= 0) {  // negative: leave the default
+        s->set_viz_interval(viz_interval);
+    }
     s->set_log_directory(dir);
     bool dashboard = !s->get_viz_directory().empty();
     EXAMM* examm = new EXAMM(
@@ -810,6 +813,10 @@ static int32_t run_viz_inserts(RNN_Genome* seed, int32_t viz_interval, const str
 
 static void test_viz_interval(RNN_Genome* seed, const string& output_directory) {
     Log::info("\n========== Live dashboard interval (--som_viz_interval) ==========\n");
+    string default_dir = output_directory + "/som_viz_default_test";
+    check(run_viz_inserts(seed, -1, default_dir, 5) == 0, "default: dashboard is off");
+    check(!std::ifstream(default_dir + "/som_viz/som.json").good(), "default: som.json is never written");
+
     string off_dir = output_directory + "/som_viz_off_test";
     check(run_viz_inserts(seed, 0, off_dir, 10) == 0, "interval 0: no dashboard directory is set");
     check(!std::ifstream(off_dir + "/som_viz/som.json").good(), "interval 0: som.json is never written");

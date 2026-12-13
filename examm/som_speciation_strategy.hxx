@@ -284,10 +284,11 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     /** Directory of the live dashboard, or empty if it is off or logging was never enabled. */
     string get_viz_directory() const;
     /**
-     * Inserts between dashboard rewrites (--som_viz_interval; default 1 = every insert, 0 = no
-     * dashboard). Each rewrite serialises every living genome on the master's critical path
-     * (about 2 ms at N = 45), so set 0 for runs whose overhead or timing is measured. Setting 0
-     * after set_log_directory() stops the rewrites and leaves the files already written.
+     * Inserts between dashboard rewrites (--som_viz_interval; default 0 = no dashboard, 1 = every
+     * insert). Off by default: each rewrite serialises every living genome on the master's
+     * critical path (about 2 ms at N = 45), which would add to measured overhead and timing.
+     * Must be set before set_log_directory() to turn the dashboard on; setting 0 afterwards stops
+     * the rewrites and leaves the files already written.
      */
     void set_viz_interval(int32_t interval);
     /** Inserts between map health rows (default 100; 0 switches the rows off). */
