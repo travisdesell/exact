@@ -44,9 +44,19 @@ vector<vector<vector<double> > > validation_outputs;
 
 void examm_thread(int32_t id) {
     while (true) {
+        // Lock wait is the threaded driver's master queue: time a worker idles before the
+        // single-threaded EXAMM state is free (logged per genome as Wait_Us).
+        std::chrono::steady_clock::time_point wait_started = std::chrono::steady_clock::now();
         examm_mutex.lock();
+        long generate_wait_us = (long) std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - wait_started
+        )
+                                    .count();
         Log::set_id("main");
         RNN_Genome* genome = examm->generate_genome();
+        if (genome != NULL) {
+            examm->add_wait_microseconds(genome->get_generation_id(), generate_wait_us);
+        }
         examm_mutex.unlock();
 
         if (genome == NULL) {
@@ -63,8 +73,14 @@ void examm_thread(int32_t id) {
         pad_evaluation(evaluation_started, pad_evaluation_ms);
         Log::release_id(log_id);
 
+        wait_started = std::chrono::steady_clock::now();
         examm_mutex.lock();
+        long insert_wait_us = (long) std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - wait_started
+        )
+                                  .count();
         Log::set_id("main");
+        examm->add_wait_microseconds(genome->get_generation_id(), insert_wait_us);
         examm->insert_genome(genome);
         examm_mutex.unlock();
 
@@ -124,6 +140,7 @@ int main(int argc, char** argv) {
     }
 
     finished = true;
+    examm->write_overhead_summary();
 
     Log::info("completed!\n");
     Log::release_id("main");

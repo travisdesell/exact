@@ -75,6 +75,18 @@ class EXAMM {
     ofstream* genome_stats_log_file;
     ofstream* genome_log_file;  // one row per returned genome, for every strategy (evaluation-time bias)
     int32_t returned_genomes;   // genomes back from workers, NaN-fitness discards included
+
+    // Overhead timers (H4, E3): master-side time spent outside evaluation, the same for every
+    // strategy. Per genome in genome_log.csv, totals in overhead_summary.csv.
+    map<int32_t, long> generate_us_by_id;  // generation id -> generate_genome() us, until logged
+    map<int32_t, long> operator_us_by_id;  // generation id -> us inside mutate/crossover, until logged
+    map<int32_t, long> wait_us_by_id;      // generation id -> lock wait the driver reported, until logged
+    double total_generate_seconds;         // generate_genome(), operators included
+    double total_operator_seconds;         // mutate and crossover only
+    double total_strategy_insert_seconds;  // speciation_strategy->insert_genome() only
+    double total_insert_seconds;           // insert_genome() up to its genome_log.csv row
+    double total_wait_seconds;             // workers waiting for the master (threaded driver only)
+    double total_evaluation_seconds;       // sum of the workers' backprop times
     ofstream* size_log_file;
     ofstream* generate_geneome_size_log_file;
     ofstream* best_genome_size_log;
@@ -127,6 +139,20 @@ class EXAMM {
     RNN_Genome* generate_genome();
     bool insert_genome(RNN_Genome* genome);
 
+    /**
+     * Time a worker spent waiting for the master on this genome's behalf (lock wait in the
+     * threaded driver), logged in its genome_log.csv row as Wait_Us. Calls add up.
+     */
+    void add_wait_microseconds(int32_t generation_id, long microseconds);
+
+    /**
+     * Writes overhead_summary.csv (one row: wall time, master busy time by part, worker wait,
+     * evaluation time) into the output directory and logs it. Call once, after the search ends.
+     * driver_busy_seconds: the MPI master's whole message handling (receive, (de)serialise,
+     * generate/insert, send); negative when the driver has none (threaded driver), left blank.
+     */
+    void write_overhead_summary(double driver_busy_seconds = -1.0);
+
     void mutate(int32_t max_mutations, RNN_Genome* p1);
 
     void attempt_node_insert(
@@ -160,7 +186,9 @@ class EXAMM {
     void initialize_seed_genome();
     void update_op_log_statistics(RNN_Genome* genome, int32_t insert_position);
     /** One genome_log.csv row. insert_position < 0: not kept; nan_fitness: discarded before the strategy saw it. */
-    void write_genome_log(RNN_Genome* genome, int32_t insert_position, bool nan_fitness);
+    void write_genome_log(
+        RNN_Genome* genome, int32_t insert_position, bool nan_fitness, long strategy_insert_us, long insert_us
+    );
 };
 
 #endif

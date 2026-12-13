@@ -148,11 +148,19 @@ void master(int32_t max_rank) {
     Log::debug("MAX int32_t: %d\n", numeric_limits<int32_t>::max());
 
     int32_t terminates_sent = 0;
+    // Master busy time: everything after a message arrives (receive, deserialise, generate or
+    // insert, serialise, send). Time inside MPI_Probe is idle. Reported in overhead_summary.csv.
+    double handling_seconds = 0.0;
 
     while (true) {
         // wait for a incoming message
         MPI_Status status;
         MPI_Probe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &status);
+        std::chrono::steady_clock::time_point handling_started = std::chrono::steady_clock::now();
+        auto add_handling = [&]() {
+            handling_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - handling_started).count();
+        };
 
         int32_t source = status.MPI_SOURCE;
         int32_t tag = status.MPI_TAG;
@@ -185,6 +193,8 @@ void master(int32_t max_rank) {
 
                 Log::debug("sent: %d terminates of %d\n", terminates_sent, (max_rank - 1));
                 if (terminates_sent >= max_rank - 1) {
+                    add_handling();
+                    examm->write_overhead_summary(handling_seconds);
                     return;
                 }
 
@@ -199,6 +209,7 @@ void master(int32_t max_rank) {
                 // delete this genome as it will not be used again
                 delete genome;
             }
+            add_handling();
         } else if (tag == GENOME_LENGTH_TAG) {
             Log::debug("received genome from: %d\n", source);
             RNN_Genome* genome = receive_genome_from(source);
@@ -216,6 +227,7 @@ void master(int32_t max_rank) {
 
             // delete the genome as it won't be used again, a copy was inserted
             delete genome;
+            add_handling();
             // this genome will be deleted if/when removed from population
         } else {
             Log::fatal("ERROR: received message from %d with unknown tag: %d", source, tag);
