@@ -377,6 +377,16 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     // Membership (G8, D8): re-assign to the current BMU after every insert unless --som_sticky.
     strategy->set_reassign_membership(!argument_exists(arguments, "--som_sticky"));
 
+    // G20, empty-slot borrowing: under-full units lend their free slots to the fittest genomes
+    // that do not fit their own unit, so up to N genomes live (--som_borrow on|off).
+    string borrow = strategy->get_borrow_capacity() ? "on" : "off";
+    get_argument(arguments, "--som_borrow", false, borrow);
+    if (borrow != "on" && borrow != "off") {
+        Log::fatal("--som_borrow must be 'on' or 'off' (got '%s')\n", borrow.c_str());
+        exit(1);
+    }
+    strategy->set_borrow_capacity(borrow == "on");
+
     // Logging (G13, G14): per-genome and map health CSVs next to EXAMM's own logs.
     int32_t health_interval = 100;
     get_argument(arguments, "--som_health_interval", false, health_interval);

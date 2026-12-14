@@ -922,6 +922,180 @@ static void test_reassign(RNN_Genome* seed, bool reassign) {
     delete flat_seed;
 }
 
+// G20: the borrowing rule on its own, without genomes.
+static void test_borrow_keep_counts() {
+    Log::info("\n========== G20: borrowing rule (keep counts) ==========\n");
+    using V = vector<vector<double>>;
+    auto keep = [](const V& f, const vector<int32_t>& cap, int32_t n) {
+        return SomSpeciationStrategy::borrow_keep_counts(f, cap, n);
+    };
+    vector<int32_t> caps = {2, 2, 2};
+
+    check(keep(V{{1, 2, 3, 4}, {}, {5}}, caps, 6) == vector<int32_t>({4, 0, 1}),
+          "lend: unit 0 keeps 2 own + 2 borrowed from empty unit 1, total 5 <= N = 6");
+    check(keep(V{{1, 2, 3, 4}, {0.5, 0.6}, {5}}, caps, 6) == vector<int32_t>({3, 2, 1}),
+          "over N: the worst borrowed genome (fitness 4) is dropped");
+    check(keep(V{{1, 2, 3, 4}, {7, 9}, {5}}, caps, 6) == vector<int32_t>({3, 2, 1}),
+          "reclaim: a genome worse than every borrower still gets its own unit's slot; the worst borrower goes");
+    check(keep(V{{1, 2}, {3, 10}, {}}, caps, 6) == vector<int32_t>({2, 2, 0}), "under capacity everywhere: nothing dropped");
+    check(keep(V{{1, 2, 3}, {1, 2, 3}, {}}, caps, 5) == vector<int32_t>({3, 2, 0}),
+          "tie between borrowers: the lower unit index wins (no random draw)");
+    check(keep(V{{1, 2, 3, 4, 5}}, {3}, 3) == vector<int32_t>({3}), "K = 1: keeps the best N, as steady state");
+
+    // Invariants on random maps: total = min(N, living), own share always kept, kept is a prefix,
+    // and no dropped borrower is better than a kept one.
+    minstd_rand0 generator(2026);
+    uniform_real_distribution<double> fitness(0.0, 1.0);
+    bool ok = true;
+    for (int32_t trial = 0; trial < 2000 && ok; trial++) {
+        int32_t k = 1 + (int32_t) (generator() % 16);
+        int32_t n = k + (int32_t) (generator() % 60);
+        vector<int32_t> cap(k, n / k);
+        for (int32_t u = 0; u < n % k; u++) {
+            cap[u]++;
+        }
+        V f(k);
+        int32_t living = 0;
+        for (int32_t u = 0; u < k; u++) {
+            int32_t size = (generator() % 3 == 0) ? 0 : (int32_t) (generator() % (2 * cap[u] + 3));
+            for (int32_t i = 0; i < size; i++) {
+                f[u].push_back(std::round(fitness(generator) * 20.0) / 20.0);  // coarse, so ties happen
+            }
+            std::sort(f[u].begin(), f[u].end());
+            living += size;
+        }
+        vector<int32_t> kept = keep(f, cap, n);
+        int32_t total = 0;
+        double worst_kept_borrower = -1.0, best_dropped = 2.0;
+        for (int32_t u = 0; u < k; u++) {
+            int32_t size = (int32_t) f[u].size();
+            ok = ok && kept[u] <= size && kept[u] >= std::min(size, cap[u]);
+            total += kept[u];
+            for (int32_t i = cap[u]; i < size; i++) {
+                if (i < kept[u]) {
+                    worst_kept_borrower = std::max(worst_kept_borrower, f[u][i]);
+                } else {
+                    best_dropped = std::min(best_dropped, f[u][i]);
+                }
+            }
+        }
+        ok = ok && total == std::min(n, living) && worst_kept_borrower <= best_dropped;
+    }
+    check(ok, "2,000 random maps: total = min(N, living), own share kept, no dropped borrower beats a kept one");
+}
+
+// G20 inside a run: children clustered near two points occupy few of the 9 units. Without
+// borrowing the empty units' slots are lost; with it the population fills to N, and the logs
+// agree with the counters. Living never exceeds N.
+static void test_borrowing_run(RNN_Genome* seed, const string& output_directory, bool borrow, bool reassign) {
+    string label = string(borrow ? "borrow" : "no borrow") + (reassign ? "" : ", sticky");
+    Log::info("\n========== G20: borrowing in a run (%s) ==========\n", label.c_str());
+    vector<string> types = {"simple"};
+    WeightRules* weight_rules = new WeightRules();
+    GenomeProperty* genome_property = new GenomeProperty();
+    genome_property->set_bp_iterations(1);
+
+    const int32_t n = 27, interval = 10, total = 200;
+    SomSpeciationStrategy* s = new SomSpeciationStrategy(3, 3, 3, 0.5, 0.25, 0.25, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
+    s->set_population_size(n);
+    s->set_reassign_membership(reassign);
+    s->set_borrow_capacity(borrow);
+    s->set_health_interval(interval);
+    string dir = output_directory + "/som_borrow_test_" + (borrow ? "on" : "off") + (reassign ? "" : "_sticky");
+    s->set_log_directory(dir);
+    EXAMM* examm = new EXAMM(
+        3, 9, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0, 1,
+        "fixed in test"
+    );
+    examm->set_possible_node_types(types);
+    check(s->get_borrow_capacity() == borrow, label + ": borrowing flag is kept");
+
+    minstd_rand0 generator(4242);
+    uniform_real_distribution<double> rng_0_1(0.0, 1.0);
+    function<void(int32_t, RNN_Genome*)> mutate_fn = [examm](int32_t k, RNN_Genome* g) { examm->mutate(k, g); };
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover_fn = [examm](RNN_Genome* x, RNN_Genome* y) {
+        return examm->crossover(x, y);
+    };
+    minstd_rand0 eval_generator(77);
+    bool never_over = true;
+    int32_t max_borrowed = 0;
+    for (int32_t i = 0; i < total; i++) {
+        RNN_Genome* g = s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+        vector<double> weights(g->get_number_weights());
+        for (double& w : weights) {
+            w = (i % 2 == 0 ? 3.0 : -3.0) + 0.1 * rng_0_1(eval_generator);
+        }
+        g->set_weights(weights);
+        SomGenomeTestAccess::set_fitness(g, 1.0 + rng_0_1(eval_generator));
+        s->insert_genome(g);
+        delete g;
+        int32_t living = s->compute_map_health().living;
+        never_over = never_over && living <= n;
+        max_borrowed = std::max(max_borrowed, s->get_borrowed_slots());
+        if (!borrow) {
+            for (int32_t u = 0; u < s->get_number_units(); u++) {
+                never_over = never_over && s->get_unit_size(u) <= s->get_unit_capacity(u);
+            }
+        }
+    }
+    SomMapHealth h = s->compute_map_health();
+    Log::info(
+        "%s: living %d of %d, %d of 9 units occupied, borrowed slots at most %d, reclaims %d\n", label.c_str(), h.living,
+        n, h.occupied_units, max_borrowed, s->get_total_reclaims()
+    );
+    check(never_over, label + ": living never exceeds N (and no unit its own capacity without borrowing)");
+    if (borrow) {
+        check(h.occupied_units < 9, label + ": precondition, some units are empty");
+        check(max_borrowed > 0, label + ": occupied units borrow the empty units' slots");
+        check(h.living > 3 * h.occupied_units, label + ": more genomes live than the occupied units' own capacity");
+    } else {
+        check(max_borrowed == 0 && s->get_total_reclaims() == 0, label + ": nothing is borrowed or reclaimed");
+    }
+
+    // Genome log: reclaims and rejections add up. Population log: one row per living genome.
+    auto read_rows = [](const string& path) {
+        vector<vector<string>> rows;
+        std::ifstream in(path);
+        string line;
+        while (std::getline(in, line)) {
+            vector<string> row;
+            std::stringstream ss(line);
+            string cell;
+            while (std::getline(ss, cell, ',')) {
+                row.push_back(cell);
+            }
+            rows.push_back(row);
+        }
+        return rows;
+    };
+    auto genome_rows = read_rows(dir + "/som_genome_log.csv");
+    auto map_rows = read_rows(dir + "/som_map_log.csv");
+    auto pop_rows = read_rows(dir + "/som_population_log.csv");
+    auto column = [](const vector<string>& header, const string& name) {
+        return (int32_t) (std::find(header.begin(), header.end(), name) - header.begin());
+    };
+    int32_t reason_col = column(genome_rows[0], "Reason");
+    int32_t reclaimed = 0;
+    for (size_t r = 1; r < genome_rows.size(); r++) {
+        reclaimed += genome_rows[r][reason_col] == "kept_reclaimed" ? 1 : 0;
+    }
+    check(reclaimed == s->get_total_reclaims(), label + ": genome log kept_reclaimed rows = reclaim counter");
+    int32_t living_col = column(map_rows[0], "Living"), borrowed_col = column(map_rows[0], "Borrowed_Slots");
+    check(borrowed_col < (int32_t) map_rows[0].size(), label + ": map log has Borrowed_Slots");
+    bool snapshots_match = map_rows.size() == 1 + total / interval;
+    for (size_t r = 1; r < map_rows.size() && snapshots_match; r++) {
+        int32_t evaluated = std::stoi(map_rows[r][0]);
+        int32_t rows_at = 0;
+        for (size_t p = 1; p < pop_rows.size(); p++) {
+            rows_at += std::stoi(pop_rows[p][0]) == evaluated ? 1 : 0;
+        }
+        snapshots_match = rows_at == std::stoi(map_rows[r][living_col]);
+    }
+    check(snapshots_match, label + ": population log has one row per living genome at every health row");
+
+    delete examm;
+}
+
 // G14 on a one-unit map: everything maps to the one unit, so nothing is misfiled, the
 // largest unit holds everyone and there is no second BMU to be far away.
 static void test_map_health_single_unit(RNN_Genome* seed) {
@@ -1053,6 +1227,10 @@ int main(int argc, char** argv) {
     test_map_health_single_unit(seed);
     test_reassign(seed, true);
     test_reassign(seed, false);
+    test_borrow_keep_counts();
+    test_borrowing_run(seed, test_output_directory, false, true);
+    test_borrowing_run(seed, test_output_directory, true, true);
+    test_borrowing_run(seed, test_output_directory, true, false);
 
     delete g1;
     delete g2;

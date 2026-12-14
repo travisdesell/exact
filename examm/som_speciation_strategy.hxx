@@ -159,6 +159,12 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     int32_t window_reassign_moves;
     int32_t window_reassign_evictions;
 
+    // Empty-slot borrowing (G20): see set_borrow_capacity().
+    bool borrow_capacity;
+    int32_t total_reclaims;   // inserts that dropped a borrowed genome from another unit
+    int32_t window_reclaims;
+    ofstream* population_log;  // every living genome at each map health row (som_population_log.csv)
+
     // Overhead (G15), in seconds of the master's time.
     std::chrono::steady_clock::time_point start_time;
     double som_insert_seconds;    // catalogue, encode, BMU, update and compress
@@ -215,6 +221,15 @@ class SomSpeciationStrategy : public SpeciationStrategy {
      * evictions of this pass.
      */
     void reassign(int32_t& moves, int32_t& evictions);
+
+    /** Island capacity of a unit: its own capacity, or N when borrowing (the pool caps the total). */
+    int32_t island_capacity(int32_t unit) const;
+    /**
+     * Borrowing on: trims the population to N by borrow_keep_counts(). Units that lose genomes
+     * are rebuilt; removed gets (generation id, unit) of every genome dropped.
+     */
+    void enforce_population_cap(vector<std::pair<int32_t, int32_t>>& removed);
+    void write_population_snapshot();
 
    public:
     SomSpeciationStrategy(
@@ -302,6 +317,33 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     int32_t get_total_reassign_moves() const;
     int32_t get_total_reassign_evictions() const;
     double get_som_reassign_seconds() const;
+
+    /**
+     * G20, empty-slot borrowing (--som_borrow on|off). Off: every unit holds at most its own
+     * capacity N/K, so the slots of empty units are lost. On: every unit keeps up to its own
+     * capacity, and the free slots of under-full units form one pool shared by the genomes that
+     * do not fit their own unit, fittest first, so up to N genomes live whatever the occupancy.
+     * Genomes always stay in their BMU unit; only capacity moves. A genome arriving at an
+     * under-full unit reclaims a slot: the worst borrowed genome anywhere is dropped. Must be set
+     * before initialize_population(); later calls are ignored with a warning.
+     */
+    void set_borrow_capacity(bool borrow);
+    bool get_borrow_capacity() const;
+    /** Inserts that dropped a borrowed genome from another unit (a slot reclaimed). */
+    int32_t get_total_reclaims() const;
+    /** Genomes living beyond their own unit's capacity, summed over units. */
+    int32_t get_borrowed_slots() const;
+
+    /**
+     * Borrowing rule, pure so it can be tested without genomes. unit_fitness[u] holds unit u's
+     * fitnesses best first (lower is better); capacity[u] its own capacity, summing to population.
+     * Returns how many genomes each unit keeps, always a best-first prefix: its own
+     * min(size, capacity), plus the overflow genomes that win the pool of free slots, compared by
+     * fitness across units (ties: lower unit index, then rank). No random draws.
+     */
+    static vector<int32_t> borrow_keep_counts(
+        const vector<vector<double>>& unit_fitness, const vector<int32_t>& capacity, int32_t population
+    );
 
     /** Map health now, over the living genomes. Encodes every living genome, so not free. */
     SomMapHealth compute_map_health() const;

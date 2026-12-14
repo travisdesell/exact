@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <iomanip>
 #include <sstream>
+#include <tuple>
+#include <utility>
 using std::ostringstream;
 using std::to_string;
 
@@ -82,6 +84,10 @@ SomSpeciationStrategy::SomSpeciationStrategy(
       total_reassign_evictions(0),
       window_reassign_moves(0),
       window_reassign_evictions(0),
+      borrow_capacity(false),
+      total_reclaims(0),
+      window_reclaims(0),
+      population_log(NULL),
       start_time(std::chrono::steady_clock::now()),
       som_insert_seconds(0.0),
       som_select_seconds(0.0),
@@ -157,7 +163,7 @@ string SomSpeciationStrategy::map_log_header() {
            "Misfiled_Share,Window_Inserts,Window_Migrations,Window_Evictions,Window_Rejected,"
            "Window_Reassign_Moves,Window_Reassign_Evictions,Mean_Node_Distance,Mean_Edge_Distance,"
            "Node_Vector_Size,Edge_Vector_Size,Alpha,Sigma,SOM_Insert_Seconds,SOM_Select_Seconds,"
-           "SOM_Health_Seconds,SOM_Reassign_Seconds,SOM_Share_Of_Wall";
+           "SOM_Health_Seconds,SOM_Reassign_Seconds,SOM_Share_Of_Wall,Borrowed_Slots,Window_Reclaims";
 }
 
 void SomSpeciationStrategy::set_log_directory(const string& dir) {
@@ -183,6 +189,16 @@ void SomSpeciationStrategy::set_log_directory(const string& dir) {
             map_log = NULL;
         } else {
             (*map_log) << map_log_header() << std::endl;
+        }
+    }
+    if (population_log == NULL) {
+        population_log = new ofstream(dir + "/som_population_log.csv");
+        if (!population_log->is_open()) {
+            Log::error("SOM: could not open %s/som_population_log.csv\n", dir.c_str());
+            delete population_log;
+            population_log = NULL;
+        } else {
+            (*population_log) << "Evaluated,Unit,Unit_Size,Unit_Capacity,Generation_ID,Fitness,Weights" << std::endl;
         }
     }
 
@@ -741,7 +757,7 @@ void SomSpeciationStrategy::reassign(int32_t& moves, int32_t& evictions) {
         std::stable_sort(members[t].begin(), members[t].end(), [](RNN_Genome* a, RNN_Genome* b) {
             return a->get_fitness() < b->get_fitness();
         });
-        Island* rebuilt = new Island(t, unit_capacity[t]);
+        Island* rebuilt = new Island(t, island_capacity(t));
         for (RNN_Genome* g : members[t]) {
             g->set_group_id(t);
             if (rebuilt->insert_genome(g) < 0) {
@@ -759,6 +775,125 @@ void SomSpeciationStrategy::reassign(int32_t& moves, int32_t& evictions) {
     for (Island* island : old_islands) {
         delete island;
     }
+}
+
+void SomSpeciationStrategy::set_borrow_capacity(bool borrow) {
+    if (population_initialized) {
+        Log::warning("SOM borrowing set after the population was initialised; ignored\n");
+        return;
+    }
+    borrow_capacity = borrow;
+    Log::info(
+        "SOM empty-slot borrowing: %s\n", borrow_capacity
+                                              ? "on (free slots of under-full units are shared, fittest first)"
+                                              : "off (each unit holds at most its own capacity)"
+    );
+}
+
+bool SomSpeciationStrategy::get_borrow_capacity() const {
+    return borrow_capacity;
+}
+
+int32_t SomSpeciationStrategy::get_total_reclaims() const {
+    return total_reclaims;
+}
+
+int32_t SomSpeciationStrategy::get_borrowed_slots() const {
+    int32_t borrowed = 0;
+    for (int32_t u = 0; u < (int32_t) niches.size(); u++) {
+        borrowed += std::max(0, niches[u]->size() - unit_capacity[u]);
+    }
+    return borrowed;
+}
+
+int32_t SomSpeciationStrategy::island_capacity(int32_t unit) const {
+    return borrow_capacity ? fill_size() : unit_capacity[unit];
+}
+
+vector<int32_t> SomSpeciationStrategy::borrow_keep_counts(
+    const vector<vector<double>>& unit_fitness, const vector<int32_t>& capacity, int32_t population
+) {
+    size_t k = unit_fitness.size();
+    vector<int32_t> keep(k, 0);
+    int32_t guaranteed = 0;
+    // (fitness, unit, rank) of every genome past its own unit's capacity.
+    vector<std::tuple<double, int32_t, int32_t>> overflow;
+    for (size_t u = 0; u < k; u++) {
+        int32_t size = (int32_t) unit_fitness[u].size();
+        int32_t own = std::min(size, std::max(0, capacity[u]));
+        keep[u] = own;
+        guaranteed += own;
+        for (int32_t rank = own; rank < size; rank++) {
+            overflow.emplace_back(unit_fitness[u][rank], (int32_t) u, rank);
+        }
+    }
+    int32_t free_slots = std::max(0, population - guaranteed);
+    if (overflow.empty() || free_slots == 0) {
+        return keep;
+    }
+    // Tuple order: fitness, then unit, then rank. A unit's fitnesses are sorted, so the winners
+    // of each unit are always its best overflow genomes and keep[u] stays a prefix.
+    std::sort(overflow.begin(), overflow.end());
+    int32_t winners = std::min(free_slots, (int32_t) overflow.size());
+    for (int32_t i = 0; i < winners; i++) {
+        keep[std::get<1>(overflow[i])]++;
+    }
+    return keep;
+}
+
+void SomSpeciationStrategy::enforce_population_cap(vector<std::pair<int32_t, int32_t>>& removed) {
+    removed.clear();
+    if (!borrow_capacity) {
+        return;
+    }
+    int32_t living = number_living_genomes();
+    if (living <= fill_size()) {
+        return;
+    }
+
+    vector<vector<double>> unit_fitness(number_units);
+    for (int32_t u = 0; u < number_units; u++) {
+        for (RNN_Genome* g : niches[u]->get_genomes()) {  // Island keeps them best first
+            unit_fitness[u].push_back(g->get_fitness());
+        }
+    }
+    vector<int32_t> keep = borrow_keep_counts(unit_fitness, unit_capacity, fill_size());
+
+    for (int32_t u = 0; u < number_units; u++) {
+        vector<RNN_Genome*> genomes = niches[u]->get_genomes();
+        if (keep[u] >= (int32_t) genomes.size()) {
+            continue;
+        }
+        // Island has no remove: rebuild the unit with its kept prefix (insert stores copies).
+        Island* rebuilt = new Island(u, island_capacity(u));
+        for (int32_t i = 0; i < (int32_t) genomes.size(); i++) {
+            if (i < keep[u]) {
+                rebuilt->insert_genome(genomes[i]);
+            } else {
+                removed.push_back(std::make_pair(genomes[i]->get_generation_id(), u));
+            }
+        }
+        for (RNN_Genome* g : genomes) {
+            delete g;
+        }
+        delete niches[u];
+        niches[u] = rebuilt;
+    }
+}
+
+void SomSpeciationStrategy::write_population_snapshot() {
+    if (population_log == NULL) {
+        return;
+    }
+    for (int32_t u = 0; u < number_units; u++) {
+        vector<RNN_Genome*> genomes = niches[u]->get_genomes();
+        for (RNN_Genome* g : genomes) {
+            (*population_log) << evaluated_genomes << "," << u << "," << genomes.size() << "," << unit_capacity[u]
+                              << "," << g->get_generation_id() << "," << g->get_fitness() << ","
+                              << g->get_number_weights() << "\n";
+        }
+    }
+    population_log->flush();
 }
 
 int32_t SomSpeciationStrategy::row_of(int32_t index) const {
@@ -874,7 +1009,7 @@ void SomSpeciationStrategy::initialize_population(function<void(int32_t, RNN_Gen
     niches.clear();
     niches.reserve((size_t) number_units);
     for (int32_t i = 0; i < number_units; i++) {
-        niches.push_back(new Island(i, unit_capacity[i]));
+        niches.push_back(new Island(i, island_capacity(i)));
     }
 
     // Seed the catalog so unit vectors start at a consistent size.
@@ -1185,7 +1320,9 @@ void SomSpeciationStrategy::write_map_health() {
                << vector_space.get_node_vector_size() << ","
                << vector_space.get_edge_vector_size() << "," << current_alpha() << "," << current_sigma() << ","
                << som_insert_seconds << "," << som_select_seconds << "," << som_health_seconds << ","
-               << som_reassign_seconds << "," << (wall > 0.0 ? som_seconds / wall : 0.0) << std::endl;
+               << som_reassign_seconds << "," << (wall > 0.0 ? som_seconds / wall : 0.0) << ","
+               << get_borrowed_slots() << "," << window_reclaims << std::endl;
+    write_population_snapshot();
 
     Log::info(
         "SOM map at %d inserts: %d of %d units occupied, largest unit %.0f%% of %d genomes, QE=%f TE=%f, "
@@ -1200,6 +1337,7 @@ void SomSpeciationStrategy::write_map_health() {
     window_rejected = 0;
     window_reassign_moves = 0;
     window_reassign_evictions = 0;
+    window_reclaims = 0;
     window_node_distance = 0.0;
     window_edge_distance = 0.0;
 }
@@ -1255,7 +1393,7 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
 
     // What the unit holds before the insert, to tell evictions and duplicate replacements apart.
     Island* niche = niches[bmu];
-    bool unit_was_full = niche->size() >= unit_capacity[bmu];
+    bool unit_was_full = niche->size() >= island_capacity(bmu);
     double worst_before = niche->size() > 0 ? niche->get_worst_fitness() : EXAMM_MAX_DOUBLE;
     vector<std::pair<int32_t, string>> before;
     for (RNN_Genome* g : niche->get_genomes()) {
@@ -1293,6 +1431,37 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
                     window_evictions++;
                 }
                 break;
+            }
+        }
+    }
+    niche = NULL;  // enforce_population_cap() may rebuild the unit
+
+    // G20: with borrowing, units hold up to N, so the total is capped here instead. The genome
+    // dropped is the worst borrowed one: the new genome itself (not kept), one of its own unit
+    // (an ordinary eviction), or one borrowing in another unit (a slot reclaimed).
+    if (borrow_capacity && insert_position >= 0) {
+        vector<std::pair<int32_t, int32_t>> trimmed;
+        enforce_population_cap(trimmed);
+        for (const auto& entry : trimmed) {
+            if (entry.first == genome->get_generation_id()) {
+                reason = "rejected_worse";
+                insert_position = -1;
+                removed_id = -1;
+                total_rejected++;
+                window_rejected++;
+                break;
+            }
+        }
+        if (insert_position >= 0 && !trimmed.empty() && removed_id < 0) {
+            removed_id = trimmed[0].first;
+            if (trimmed[0].second == bmu) {
+                reason = "kept_evicted";
+                total_evictions++;
+                window_evictions++;
+            } else {
+                reason = "kept_reclaimed";
+                total_reclaims++;
+                window_reclaims++;
             }
         }
     }
