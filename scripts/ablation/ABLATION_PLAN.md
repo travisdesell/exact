@@ -1,0 +1,519 @@
+# Speciation ablation: islands, MAP-Elites, SOM, number of niches, SOM distance
+
+Written 14 Dec 2026, branch `diana/topologies` at `381c8b2d`. Runner: `scripts/ablation/ablation.py` (`run_ablation.sh` is a wrapper for old launch lines).
+Session log (decisions and changes): `scripts/ablation/SESSION_LOG.md`.
+Experiment IDs (E1, E4, E6, E8, E9) and hypotheses (H1–H5, S6) refer to `SOMtoy/docs/EXPERIMENTS.md`
+and `SOMtoy/docs/HYPOTHESES.md`.
+
+An ablation study removes or swaps one component of a system at a time, holding everything else
+fixed. The difference in results is then credited to that component. Here the system is EXAMM, and
+the component is the speciation strategy and its parts:
+
+| Factor | Levels | What it isolates |
+|---|---|---|
+| Strategy | islands, MAP-Elites, SOM (and steady state as "no speciation") | How niches are formed and who mates with whom |
+| Number of niches K, at fixed population N = 45 | islands 1, 3, 5, 9, 15; SOM 4, 9, 16, 45 (and 1, 2 in the ideal tier) | Diversity (many small niches) against exploitation (few large ones) |
+| SOM distance | `scaled` (node i's weights scaled by 1/n_i, no global μ), `raw`, `inclusion`; `mixed_raw` and `mixed_scaled` once built | What "similar genomes" means to the map |
+| SOM empty-slot borrowing (G20, S3) | on, off. On by default since `9187c5c3`, chosen by the borrowing comparison (see "Borrowing comparison and default"); off is a design arm | Whether stranded capacity in empty units, rather than the map itself, drives the SOM's results |
+
+Three tiers follow. Each tier's configurations contain the previous tier's, with the same run
+names. So the quick runs become the first 5 replicates of the sufficient tier in the same folder,
+and the runner skips them.
+
+## Settings shared by every tier
+
+- **Population N = 45 in every arm.** This matches E1 and the baselines already run
+  (`SOMtoy/runs/baselines_2026-12-13`). Only K varies. Islands use K × (45/K). The SOM uses
+  `--som_population_size 45`, which splits 45 over its K units. MAP-Elites uses 9 × 5 cells of
+  one elite.
+- **45 is capacity, not the living population.** Islands fill every slot. SOM units and
+  MAP-Elites cells can stay empty, so their living population can be smaller (G20, see Known
+  issues). Report the living population per arm next to every result: `Living` and
+  `Occupied_Units` in `som_map_log.csv` (a row every 100 inserts), `Occupied_Cells` in
+  `map_elites_genome_log.csv`. Without that, the SOM K ladder mixes "more units" with "fewer
+  living genomes". Borrowing (G20) is meant to keep SOM `Living` near 45; report it either way,
+  and `Borrowed_Slots` once that column exists.
+- **Centre point K = 9.** At K = 9, islands 9×5, SOM 3×3 and MAP-Elites (45 cells, or 3×3 cells
+  of 5 in the ideal tier) differ only in how niches form and mate. Every ladder passes through
+  this point.
+- **Budget = returned (evaluated) genomes.** The island strategy counts its 45 untrained fill
+  copies toward `--max_genomes`, so island arms get 45 more (as in `run_e1.sh`). Compare all
+  runs at equal returned genomes (`bias_metrics.py --returned`), or on the Total BP Epochs
+  column.
+- **Fixed settings:** 5 epochs (`--bp_iterations 5`), `--num_mutations 2`, node types `simple
+  UGRNN MGU GRU delta LSTM`, 4 threads per run, 2 runs at a time. These match the baselines.
+  Thread count changes the asynchronous dynamics, so keep it fixed across every arm.
+- **Seeds.** EXAMM's evolution stream takes `--seed`, and the SOM's prototype stream takes
+  `--som_seed`. Without them each comes from the clock (with different salts, so the two are
+  unrelated). Every run writes the seeds it used, and where they came from, to `seeds.csv` in its
+  output directory, whatever the log level. Passing them back repeats the operator sequence of
+  the fill phase exactly. After that, the order in which threads return genomes differs from run
+  to run, and each genome's weight initialisation still has its own clock seed
+  (`rnn/rnn_genome.cxx:136`), so a whole run is still not reproducible. The runner sets both
+  `--seed` and `--som_seed` to the replicate number, so replicate r of every arm starts from the
+  same EXAMM seed and SOM replicates do not share one initial map. Reused baselines
+  (`--reuse-from`) predate `--seed` and are clock-seeded; their `seeds.csv` is missing.
+- **Metrics and tests** (as in HYPOTHESES.md):
+  - Primary: best validation MSE at the end, and at half the budget.
+  - Also: anytime curves (best MSE against returned genomes and against wallclock), size of the
+    best genome, and overhead (`overhead_summary.csv`).
+  - SOM arms also report QE and TE (`som_map_log.csv`).
+  - Test: two-sided Mann–Whitney U per dataset, Holm-corrected, with Vargha–Delaney A12 and a
+    bootstrap 95% interval.
+- **"Settled" check.** A run has settled if the median best MSE improves by under 5% over the
+  last quarter of the budget. Report any arm that fails this as pre-convergence. From the
+  baselines:
+  - Wind is near a plateau at 2,000 genomes. Islands improve 1–4% from 1,500 to 2,000. Steady
+    state improves 4–10%.
+  - Coal is not settled at 2,000. Several runs improve 10–30% from 1,500 to 2,000.
+
+## Does the number of islands matter?
+
+Yes, and it should be varied rather than fixed at one value.
+
+- At a fixed total population, K trades the size of each island against how many separate
+  searches run. Small islands lose diversity fast, and large ones behave like one population.
+  Whitley, Rana and Heckendorn set up exactly this trade (N_island = N_total / M). Their
+  abstract ties the island model's advantage to properties of the problem (separability)
+  ([Whitley et al. 1998](https://neo.lcc.uma.es/Articles/WRH98.pdf); only the first page was
+  read). If the benefit depends on the problem, the best K probably does too. That is an
+  inference, not their result, and it is the reason to measure K here rather than assume it.
+- Migration interval and size also change island-model behaviour
+  ([Skolicki & De Jong, GECCO 2005](https://doi.org/10.1145/1068009.1068219)). EXAMM has no
+  migration knob: inter-island crossover (rate 0.10) plays that role.
+- EXAMM's own work mostly fixes the island count (the repository scripts use 10 × 10 and
+  5 × 10). The repopulation paper in the README studies extinction and repopulation settings.
+  I could not open its PDF to confirm whether it also varies the island count.
+- Consequence: "SOM against islands" at one K confounds the strategy with the K chosen.
+- The fair comparison is the two **ladders** on one K axis at the same N. Compare the curves,
+  and compare the best point of each ladder (each family at its own best K). The quick tier
+  runs islands at K ∈ {1, 3, 9, 15} for this reason.
+
+## Tier 1: ideal (the full study, cluster scale)
+
+This is the E4 + E6 + E8 + E9 programme in one design.
+
+- **Datasets:** coal, wind, aviation (`2019_ngafid_transfer`); the proprietary series later.
+  The runner covers coal and wind; aviation needs a `dataset_flags` entry.
+- **Replicates:** 30. E9's power analysis gives 84% power for A12 = 0.71 at α = 0.05.
+- **Budgets:** 10,000 returned genomes (B1), plus equal wallclock (B2,
+  `--max_wallclock_seconds`) set from the median B1 time of islands 9×5.
+- **Configurations:** 34 per dataset (31 before the borrowing arms), run with `ablation.py ideal`.
+  - Steady state, plus islands at K ∈ {3, 5, 9, 15}.
+  - Cellular EA (islands of one genome) at every SOM grid: `cel_1x2`, `cel_2x2`, `cel_3x3`,
+    `cel_4x4`, `cel_5x9` (see "Cellular arms" below).
+  - Islands 9×5 with extinction and repopulation (the stronger island baseline).
+  - MAP-Elites 9×5 cells of 1, and 3×3 cells of 5.
+  - SOM at K ∈ {2, 4, 9, 16, 45} × {raw, inclusion, scaled}. Add `mixed_raw` and
+    `mixed_scaled` when built.
+  - SOM design ablations at the centre (E7): `--som_sticky`, `--som_partner best`,
+    `--som_no_wraparound`, and the non-default borrowing level (S3).
+  - The non-default borrowing level also at K = 16 and K = 45, where stranding is worst.
+- **Also in the ideal study, not in the runner:**
+  - Natural against padded evaluation time (E10, `--pad_evaluation_ms`).
+  - Island ring and torus topologies (E8; these need code).
+  - K = 1 SOM against steady state as a correctness check (E0).
+- **Size:** 2,040 runs for two datasets at B1 (34 configurations with the three borrowing arms; 1,860 without). That is on the order of 10⁴ core-hours (an
+  estimate, extrapolated from 2,000-genome runs). It needs the cluster.
+
+## Tier 2: sufficient (the paper-grade minimum)
+
+This tier is one factor at a time around the centre, plus the one interaction likely to matter:
+K × distance.
+
+- **Why K × distance:** the distance decides what a unit means, and its effect should grow with
+  the number of units. At K = 1 the distance does not matter at all.
+- **What is assumed rather than tested:**
+  - The SOM design knobs stay at their defaults, except borrowing (below).
+  - Repopulation is tested only at 9×5.
+  - Distance at K = 45 is assumed to behave like K = 16.
+  - Strategy × dataset is assumed small enough to read from two datasets.
+- **Datasets:** wind (2,000 genomes) and coal (`GENOMES_COAL=5000`, since coal is not settled at
+  2,000).
+- **Replicates:** 10. Two-sided Mann–Whitney U can reach p ≈ 10⁻⁵ at 10 against 10, so Holm
+  correction across about 15 comparisons is still passable.
+- **Configurations (21 per dataset):**
+  - Steady state, plus islands at K ∈ {3, 5, 9, 15}.
+  - Islands 9×5 with repopulation. The worst island is erased every 150 evaluations while at
+    least 150 remain, so about 12 times in a 2,000-genome run.
+  - MAP-Elites 9×5.
+  - SOM {2×2, 3×3, 4×4} × {scaled, raw, inclusion}.
+  - SOM 5×9 scaled (K = N).
+  - The non-default borrowing level at 3×3 and 5×9 scaled (S3: with against without borrowing,
+    at the centre and at K = N, where every empty unit is a lost genome).
+  - Cellular EA at the same four grids: `cel_2x2`, `cel_3x3`, `cel_4x4`, `cel_5x9`.
+- **Size:** 460 runs (23 configurations; 420 before the two borrowing arms).
+  - Wind: about 145 new runs after the quick tier, at about 1,700 s each with 2 at a time.
+    That is about 34 h on this Mac.
+  - Coal at 5,000 genomes: an estimated 13,000 s per run, unmeasured. That is about 300 h
+    locally, so run coal on the cluster.
+  - Coal at 2,000 genomes would take about 110 h locally, but would be reported as
+    pre-convergence.
+
+## Minimal: the paper's design (chosen 14 Dec, runs on this Mac)
+
+The user's own cut, which replaces the sufficient tier for the paper. It is a separate tier
+(`minimal` in `ablation.py`, outside the quick ⊂ sufficient ⊂ ideal chain, so it does not
+take part in the nesting check).
+
+- **Dataset and budget:** wind, 2,000 returned genomes, 5 epochs.
+- **Replicates:** 10.
+- **Population:** N = 45 in every arm.
+- **Run settings:** 4 threads × 2 runs at a time, as the baselines and the pilot. The
+  sanitizer-free binary (`build_noasan`) is copied into the output folder.
+- **No reuse:** baselines are not reused, so every run is fresh.
+- **Plain EXAMM:** every run passes `--is_sweet 0 --is_harada_selection 0 --weight_initialize
+  xavier` (`PURE_EXAMM` in `ablation.py`). These are EXAMM's defaults: no selection-bias
+  mitigation, and the default random weight initialisation. SWEET and Harada are kept out of
+  every knob comparison and tested afterwards, on the best settings only (see "Future work: SWEET
+  and Harada on the best settings").
+
+| Stage | Config | Question |
+|---|---|---|
+| 1 | `isl_3x15`, `isl_5x9`, `isl_9x5` | Island ladder at K = 3, 5, 9 |
+| 1 | `map_9x5`, `map_3x3c5` | MAP-Elites: 45 cells of 1 against 9 cells of 5 |
+| 1 | `cel_5x9` | Cellular EA at N = 45 (45 islands of 1; the user's "cel 45×1": islands are fully connected, so the shape does not matter yet) |
+| 1 | `som_1x3_{scaled,raw,inclusion}` | Distance at K = 3 (15 genomes per unit on average), against `isl_3x15` |
+| 2 | `som_3x3_<best>`, `som_5x9_<best>` | SOM at K = 9 (against `isl_9x5`, `map_3x3c5`) and K = 45 (against `map_9x5`, `cel_5x9`) |
+
+- **Size:** 11 configurations × 10 replicates = 110 runs.
+- **Borrowing:** every SOM arm passes `--som_borrow on|off` explicitly, and the level appears in
+  the name (e.g. `som_1x3_scaled_borrow_on`). The comparison of 14 Dec chose `on` (see
+  "Borrowing comparison and default").
+- **Distance rule for stage 2** (`choose_distance`, fixed before any run):
+  - The 1×3 distance with the lowest median final best validation MSE (last
+    `fitness_log.csv` row) wins.
+  - It replaces `scaled` only if its A12 against `scaled` is at least 0.64 (a medium effect).
+  - A distance with fewer than 5 finished runs takes no part.
+  - The choice and its numbers go to `distance_choice.txt`, and a restart reuses them.
+  - Caveat: the distance effect should grow with K, so at K = 3 the three distances may be
+    indistinguishable. In that case `scaled` stays.
+- **Not covered:** coal, K × distance (the distance is chosen at K = 3 only), steady state,
+  islands 15×3, repopulation, and borrowing as a design arm.
+- **Time:** not measured. As a rough guide, island arms took about 1,500 s with the sanitizer,
+  and SOM 3×3 took about 1,600 s per 900 genomes in the pilot. That gives roughly a day and a
+  half at 2 runs at a time.
+- **Launch:** `scripts/ablation/run_minimal.sh on|off`.
+  - It waits until no other `examm_mt` has run for two checks 60 s apart.
+  - It keeps the Mac awake.
+  - It writes to `SOMtoy/runs/minimal_wind_g2000/` and logs to `minimal_wind_g2000.log` next to
+    that folder.
+  - Running the same command again resumes the batch. A second runner on the same folder is
+    refused (`runner.pid`).
+  - A distance fallback (too few finished runs) is used for that execution only and is never
+    written to `distance_choice.txt`.
+
+## Tier 3: quick (finishes in 16 hours on this Mac)
+
+This is the smallest design that still answers all three questions, by effect size, on one
+dataset.
+
+- **Dataset:** wind. It is 2.7 times cheaper per genome than coal (about 1,650 s against about
+  4,500 s per 2,000-genome run), and it is near a plateau at 2,000 genomes.
+- **Budget:** 2,000 returned genomes, 5 epochs, 4 threads × 2 runs at a time.
+- **Replicates:** 5.
+
+| Config | Question it answers |
+|---|---|
+| `isl_1x45` (steady state, 1 × 45) | K = 1 reference for both ladders |
+| `isl_3x15`, `isl_9x5`, `isl_15x3` | Island ladder: does the number of islands matter? |
+| `map_9x5` | MAP-Elites against islands and SOM at N = 45 |
+| `som_3x3_scaled` | SOM centre: against `isl_9x5` at the same K and N |
+| `som_2x2_scaled`, `som_4x4_scaled` | SOM ladder: number of units |
+| `som_3x3_raw`, `som_3x3_inclusion` | Distance metric at the centre |
+| `cel_2x2`, `cel_3x3`, `cel_4x4` | Cellular EA at the SOM's K: one genome per cell, no learned placement |
+
+Every SOM arm here uses borrowing on, the default chosen by the comparison. The quick tier has no
+borrowing arm of its own: the comparison answers that question first, and the sufficient tier tests it
+with 10 replicates.
+
+- **Size:** 13 configurations × 5 replicates = 65 runs.
+  - The runner reuses a baseline only if it returned the requested number of genomes (±10), so
+    coal baselines at 2,000 are not reused for a 5,000-genome coal budget.
+  - 4 runs are reused from the baselines: `isl_1x45` r1–r2 (baseline `ss`) and `isl_9x5` r1–r2 (baseline `islands`). `wind_ss_r3` was
+    interrupted and runs again.
+  - 61 new runs × about 1,700 s ÷ 2 at a time ≈ 14 h.
+  - If the SOM and MAP-Elites arms run 30% slower than islands, that becomes about 16 h, which
+    is the limit. The cellular arms are the easiest to move: run the other ten first and the
+    cellular ones afterwards with `--only '^cel_'`, or drop `cel_4x4` if time is short.
+- **Limit:** with 5 against 5, the smallest possible two-sided Mann–Whitney p is 0.008. After
+  Holm correction over 9 comparisons, nothing can reach p < 0.05. This tier therefore reports A12
+  with bootstrap intervals and anytime curves, which show direction and size, not significance.
+  The sufficient tier's 10 replicates are what make the tests meaningful.
+- **What it cannot show:** K × distance (distance is tested only at K = 9), coal, and anything
+  past 2,000 genomes.
+
+## Runner and folder names
+
+`scripts/ablation/ablation.py` holds the whole study in one file:
+
+- **Datasets:** the `DATASETS` dictionary.
+- **Config families:** one builder each, `isl`, `cel`, `som` and `map_elites`.
+- **Tiers:** the `TIERS` dictionary holds each tier's factor levels as lists, expanded by loops.
+
+One execution builds and runs every run of a tier. The script refuses to start if a tier is
+missing a config from the tier before it.
+
+Each run gets its own folder, named by one formula (`run_folder`):
+
+```
+<dataset>_<config>_r<rep>_g<max_genomes>        e.g. wind_som_3x3_scaled_r1_g2000
+```
+
+| Family | Config name | Meaning |
+|---|---|---|
+| islands | `isl_<K>x<S>[_<tag>]` | K islands of S genomes. `isl_1x45` is steady state, `isl_9x5_repop` adds repopulation |
+| cellular | `cel_<W>x<H>` | W·H islands of one genome, matched to the SOM grid of the same name |
+| SOM | `som_<W>x<H>_<distance>[_<extra flags>]` | W×H units sharing N = 45. For example `som_3x3_scaled_sticky` |
+| MAP-Elites | `map_<Bx>x<By>[c<C>]` | Bx×By bins, with cells of C elites |
+
+- **`max_genomes`** is the `--max_genomes` EXAMM is given: the budget, plus K for island and
+  cellular arms, which count their untrained fill copies. Islands at 2,000 are therefore `_g2045`.
+- **`rep`** is also EXAMM's `--seed` and the SOM's `--som_seed`.
+- **`index.csv`** in the output folder lists every run's folder with its factors (family, K,
+  capacity, N, grid, distance, variant), so analysis can join on it instead of parsing names.
+
+**Changing datasets and budgets:**
+- To swap datasets, use `--datasets wind coal`.
+- To add a dataset, add an entry to `DATASETS`.
+- Budgets per dataset: `--genomes 2000 --genomes-for coal=5000`.
+
+**Other options:** `--reps`, `--epochs`, `--threads`, `--slots`, `--examm`, `--reuse-from`,
+`--only REGEX`, `--dry-run`, `--list` (see `python3 scripts/ablation/ablation.py --help`).
+
+## Running it
+
+Make sure `examm_mt` matches the checked-out code (it was rebuilt at `381c8b2d` on 14 Dec; this is
+a no-op if nothing changed since):
+
+```bash
+cd ~/Desktop/d2s2/exact/build && make -j8 examm_mt
+```
+
+Quick tier (about 11–13 h). This keeps the Mac awake, survives closing the terminal, and logs to
+`runs/ablation_2026-12-14.log`:
+
+```bash
+cd ~/Desktop/d2s2/exact && caffeinate -i nohup python3 scripts/ablation/ablation.py quick ~/Desktop/dsci650/HPC/som-neuroevolution/SOMtoy/runs/ablation_2026-12-14 --reuse-from ~/Desktop/dsci650/HPC/som-neuroevolution/SOMtoy/runs/baselines_2026-12-13 > ~/Desktop/dsci650/HPC/som-neuroevolution/SOMtoy/runs/ablation_2026-12-14.log 2>&1 &
+```
+
+Watch progress:
+
+```bash
+tail -f ~/Desktop/dsci650/HPC/som-neuroevolution/SOMtoy/runs/ablation_2026-12-14.log
+```
+
+Extend the same folder to the sufficient tier later. Wind needs no extra flags; coal needs the
+larger budget:
+
+```bash
+cd ~/Desktop/d2s2/exact && caffeinate -i nohup python3 scripts/ablation/ablation.py sufficient ~/Desktop/dsci650/HPC/som-neuroevolution/SOMtoy/runs/ablation_2026-12-14 --reuse-from ~/Desktop/dsci650/HPC/som-neuroevolution/SOMtoy/runs/baselines_2026-12-13 --genomes-for coal=5000 >> ~/Desktop/dsci650/HPC/som-neuroevolution/SOMtoy/runs/ablation_2026-12-14.log 2>&1 &
+```
+
+To print every command line of a tier without running anything, add `--dry-run`; `--list` prints the tier's configs and their factors. The quick
+tier's 65 command lines, as launched on 14 Dec (frozen `_binary`, SOM arms with `--borrow on`,
+no reuse), are in `scripts/ablation/commands_quick.txt`. Each run also writes its
+own command line to `command.txt` in its folder, and the batch writes `manifest.txt` (commit,
+binary and settings).
+
+**Faster binary (optional).** [CMakeLists.txt](../../CMakeLists.txt) builds with
+`-fsanitize=address`. A build without it ran the same 300-genome islands 9×5 wind run in 94 s
+against 121 s (one sample, about 22% faster). Using it would leave room for more replicates in
+16 h. Two costs:
+- The reused baselines were run with the sanitizer build, so their wallclock and overhead are
+  not comparable. Drop `--reuse-from` and run every quick-tier run fresh if you switch.
+- A sanitizer-free build stops catching memory errors like the CEA one below.
+
+To build it next to the normal build without editing `CMakeLists.txt` (a compiler wrapper adds
+`-fno-sanitize=address` after the project's flags):
+
+```bash
+mkdir -p ~/Desktop/d2s2/exact/build_noasan && cd ~/Desktop/d2s2/exact/build_noasan && printf '#!/bin/sh\nexec /usr/bin/c++ "$@" -fno-sanitize=address\n' > cxx_noasan.sh && chmod +x cxx_noasan.sh && CXX=$PWD/cxx_noasan.sh cmake .. && make -j8 examm_mt
+```
+
+Then add `--examm ~/Desktop/d2s2/exact/build_noasan/multithreaded/examm_mt` to the launch command,
+and leave out `--reuse-from`.
+
+## Known issues before running
+
+- **Stranded SOM capacity (G20): fixed, borrowing on by default (`ad21902f`, default set in
+  `9187c5c3`).** Without borrowing, at N = 45 on wind, `som_3x3_scaled` kept 20–35 of 45 genomes
+  alive and `som_4x4_scaled` 20–28 (final populations of the comparison below). With it, every run
+  kept 45. SOM arms pass `--som_borrow on` explicitly, because the frozen binary (`ad21902f`) still
+  defaults to off.
+- **CEA (islands of 1) crash: fixed in commit `9324e128`.** It was a
+  heap-buffer-overflow in `Island::copy_two_random_genomes`: intra-island crossover on an island
+  holding one genome. Now:
+  - islands of one genome use mutation 0.70 and inter-island crossover 0.30;
+  - one island of one genome is mutation only;
+  - `generate_for_filled_island` redirects any intra-island draw on a one-genome island;
+  - the four two-parent helpers handle one genome (the Harada one used to loop forever).
+
+  The `cel_*` arms need a binary built from a tree that includes the fix. The CEA arm of the
+  13 Dec baselines aborted on the old binary and is not reused.
+- **The mixed distances are not built.** `mixed_raw` and `mixed_scaled`
+  (`SOMtoy/docs/handoff-som-distance.md`) are needed for the ideal tier's distance factor. The
+  sufficient and quick tiers use the three distances that exist.
+- **Contention.** Timings assume nothing else runs on the 10 cores. The earlier baseline batch
+  ran 2 × 4 threads; the same here keeps timings comparable.
+
+## Borrowing comparison and default
+
+**What was built (`ad21902f`, `--som_borrow on|off`).** Empty-slot borrowing (G20, hypothesis S3)
+uses one global pool, not lending between lattice neighbours:
+
+- Each unit keeps up to its own capacity N/K of its own genomes.
+- The free slots, N minus the genomes kept in their own units, go to the genomes that do not fit
+  their own unit, fittest first, whichever unit they are in.
+- Genomes stay in their BMU unit; only capacity moves. Living never exceeds N.
+- A genome arriving at an under-full unit reclaims a slot: the worst borrowed genome anywhere is
+  dropped (genome log reason `kept_reclaimed`).
+- Ties go to the lower unit index, so the rule draws no random numbers (G12 still holds).
+- Logs: `Borrowed_Slots` and `Window_Reclaims` in the map log; `som_population_log.csv` lists
+  every living genome at each map-health row.
+
+**Comparison (14 Dec, 02:59–05:35).** Run by `compare_borrow.py`; results in
+`SOMtoy/runs/g20_borrow_2026-12-14/results.csv`.
+
+- Arms: `som_3x3_scaled` and `som_4x4_scaled`, with and without borrowing; nothing else differed.
+- Wind, 1,000 genomes, 5 epochs, 4 threads, 2 runs at a time, 5 seeds (`--seed` = `--som_seed`
+  = 1–5): 20 runs, on the ASan build of `ad21902f` (copied from `build/`; the quick tier
+  uses a no-ASan build of the same commit).
+- Rule, fixed before the runs: keep the option with the better final population, measured by the
+  median validation MSE of the genomes alive at the end (last snapshot of
+  `som_population_log.csv`), by the mean A12 over the two grids.
+
+| grid | measure | off: mean (median) | on: mean (median) | A12 | p |
+|---|---|---|---|---|---|
+| 3×3 | median MSE of final population | 0.00493 (0.00439) | 0.00406 (0.00407) | 0.88 | 0.056 |
+| 3×3 | best MSE | 0.00344 (0.00341) | 0.00357 (0.00351) | 0.36 | 0.55 |
+| 3×3 | living | 29.6 (30) | 45 (45) | 0.00 | 0.008 |
+| 4×4 | median MSE of final population | 0.00519 (0.00518) | 0.00432 (0.00443) | 0.88 | 0.056 |
+| 4×4 | best MSE | 0.00345 (0.00337) | 0.00374 (0.00365) | 0.16 | 0.095 |
+| 4×4 | living | 25.6 (27) | 45 (45) | 0.00 | 0.008 |
+
+A12 is P(off > on), so above 0.5 favours borrowing for MSE; p is the exact two-sided
+Mann–Whitney U (5 against 5, so the smallest possible p is 0.008).
+
+**Decision: borrowing on by default** (mean A12 = 0.88 on the primary measure).
+
+- Borrowing kept the population full and lowered its median MSE on both grids. With 5 seeds
+  neither grid reached p < 0.05.
+- The best genome was slightly worse with borrowing on both grids (not significant). A fuller
+  population spends some of its evaluations on more genomes, which may slow the best line. This
+  is the trade-off S3 has to settle, at the sufficient tier's 10 replicates and full budget.
+
+**Still to do:**
+
+- Add `--som_borrow off` as a design arm to `ablation.py`: in the ideal tier's `som_design`, and
+  at 3×3 and 5×9 in the sufficient tier.
+- The quick tier runs its SOM arms with `--borrow on` (queued 14 Dec behind the non-SOM arms).
+
+## Cellular arms
+
+`cel_WxH` is W·H islands of one genome each (`--number_islands W·H --island_size 1`), named
+after the SOM grid it matches.
+
+- **Fill:** every cell starts from its own randomly initialised seed genome, as EXAMM islands
+  always do (`generate_for_initializing_island`: an empty island gets a fresh copy of the seed
+  genome with random weights; it takes genomes from other islands only through repopulation).
+  The island strategy counts each cell's untrained fill copy toward `--max_genomes`, so the arm
+  gets K more genomes.
+- **Operators:** mutation 0.70 and inter-island crossover 0.30 (a random genome of the cell
+  with the best genome of another cell). There is no intra-island crossover.
+- **Population:** N = K, not 45. A cell arm matches a SOM arm at equal K, not at equal N. Only
+  `cel_5x9` is the N = 45 cellular EA, and the endpoint of the island ladder (45 × 1).
+- **Shape:** islands are fully connected today, so 3×3 and 9×1 would behave the same. The W×H
+  shape matters once island topologies exist (`--topology torus W H`, task T2 in
+  `TOPOLOGY_TASKS.md`). It is then a true cellular EA and the fixed-placement twin of SOM W×H.
+
+## Future work: SWEET and Harada on the best settings
+
+Decided 14 Dec:
+- **Everything else first, in plain EXAMM.** Every island, MAP-Elites, SOM and cellular
+  comparison runs without SWEET and without Harada selection.
+- **Then a small mitigation ablation.** Once those comparisons show the best island setting and
+  the best SOM setting, add the following to each:
+  - none,
+  - Harada (`--is_harada_selection 1 --harada_selection_ratio R`),
+  - SWEET (`--is_sweet 1`),
+  - possibly both.
+- **The measure:** how each changes the final population: best and median validation MSE,
+  living population and genome size.
+- **Where it runs:** the later "good enough for the paper" (sufficient) runs, at the best
+  parameters only, not crossed with K, distance or borrowing.
+
+## Future work: mating topologies
+
+Not in any tier. A mating topology is a graph over the niches: an inter-niche crossover takes
+its second parent only from a neighbour of the target niche. It is Part B of
+`experimental_design.tex`, specified in `TOPOLOGY_TASKS.md`. No arm in this plan sets a topology
+flag, so every run here uses the strategies' current partner rules.
+
+- **SOM (task T3): built, not merged.** It is commit `e9ed4154` on branch
+  `claude/t3-som-topology-cc92ef`.
+  - `--som_mating_topology <spec...>` takes any `NicheTopology` spec: `ring`, `torus 3 3`,
+    `fully_connected`, `none`, `random min max`, and so on.
+  - Its default is `lattice <som_width> <som_height> <som_mating_radius> wrap|bounded`, which is
+    today's rule.
+  - `--topology_fallback widen|intra|mutation` sets what happens when no neighbour is occupied.
+    The SOM default is `widen`, today's rule.
+  - With pinned weight seeds, default runs match the current code row for row in
+    `som_genome_log.csv`. So the SOM arms in this plan are unaffected if the branch is merged.
+  - It adds two columns at the end of `som_genome_log.csv`: `Partner_Hops` and `Fallback`.
+- **Islands (task T2):** `--topology`, `--topology_seed` and `--topology_fallback`. In progress.
+- **Matching knobs for an islands-vs-SOM topology comparison.** These flags already exist; they
+  are listed here because only that comparison needs them.
+  - `--som_p_intra 0.6667` gives intra 0.20 and inter 0.10 of children, the island split.
+    The SOM default, 0.75, gives intra 0.225 and inter 0.075.
+  - `--som_partner best` takes the best genome of the partner unit, the island partner rule.
+    The SOM default takes a random genome of the pool.
+- **Fallback:** topology arms would set `--topology_fallback intra` for both strategies.
+  `widen` reproduces today's runs, but it silently undoes any restriction the graph imposes.
+- **Before a topology arm counts:**
+  - merge T2 and T3 into `diana/topologies`, and rebuild;
+  - report the fallback counts per run. In `som_genome_log.csv`, `Fallback = mutation` also
+    counts intra draws on one-genome units, so it overcounts fallbacks per inter draw on sparse
+    maps.
+
+## Future work: the 1×1 CEA (one island of one genome)
+
+Not in any tier yet. `cel_1x1` = `--number_islands 1 --island_size 1`: a population of one
+genome, so there is no partner for crossover anywhere and every child is a mutation of the
+current genome. The child replaces it only if it is better, which makes this a (1+1)-style
+hill climber over network structure.
+
+- **Why it is interesting:** it is the K = 1, N = 1 corner of the K ladder. It shows how much of
+  any arm's result comes from population and crossover at all, against mutation alone.
+- **Asynchrony:** with 4 workers, 4 children of the same genome are evaluated at once, and
+  whichever finishes first and is better wins. So it should show evaluation-time bias in its
+  plainest form.
+- **Status:** it runs. A 40-genome wind smoke run (14 Dec) logged rates "mutation 1.00,
+  inter-island crossover 0.00", produced no crossovers and had no sanitizer errors. To add it,
+  add `(1, 1)` to the ideal tier's `cellular=` list in `ablation.py` (its budget gets +1 for the fill copy).
+
+## Future work: early start for many small islands
+
+Not used in any tier. `--seed_islands F` (default 0 = off) gives a fresh seed genome only to the
+first F empty islands. Every other empty island is filled with an offspring of genomes already
+on other islands: a mutated copy (probability 0.70), or a crossover of a random genome of one
+island with the best genome of another.
+
+- **Idea:** with many small islands (e.g. 45 cells), evolution starts after F genomes instead of
+  after one seed per island.
+- **Caveat:** EXAMM never waits for training. The first offspring therefore usually descend from
+  the seeds' untrained fill copies (random weights), not from trained genomes.
+- **Status:** one 200-genome wind smoke run with F = 4 (4 seeds, 41 islands filled from others,
+  no errors). It changes the traditional EXAMM fill, so test it as its own factor (F ∈ {1, 4,
+  K}) before using it.
+
+## Sources
+
+- Whitley, Rana, Heckendorn (1998), *The Island Model Genetic Algorithm: On Separability,
+  Population Size and Convergence*: https://neo.lcc.uma.es/Articles/WRH98.pdf (first page read).
+- Skolicki, De Jong (2005), *The influence of migration sizes and intervals on island models*,
+  GECCO 2005, pp. 1295–1302: https://doi.org/10.1145/1068009.1068219 (citation only; findings as
+  summarised by later papers, not read).
+- Lyu et al. (2021), *Improving Distributed Neuroevolution Using Island Extinction and
+  Repopulation*, EvoStar: https://www.se.rit.edu/~travis/papers/2021_EvoStar_Repopulation.pdf
+  (PDF could not be read).
