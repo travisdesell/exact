@@ -13,9 +13,9 @@ runner and names look the way they do. Dates are 2026.
   "Clock seeds" caveat → "Partial seeding": thread order and weight initialisation still vary).
   Reused baselines would be clock-seeded; the plan says so.
 - `commands_quick.txt` regenerated as the two batches actually launched: 65 lines, all with
-  `--seed`, frozen binary, SOM arms `_borrow_on`.
+  `--seed`, frozen binary, SOM arms `_borrow_off` (were `_borrow_on` until the default went back to off).
 
-## 14 Dec: borrowing on by default; the quick tier launched
+## 14 Dec: borrowing off by default (after a turn on); the quick tier launched
 
 - **G20 as built** (`ad21902f`): one global pool of free slots, not lending between neighbours
   (the user's choice). Details in ABLATION_PLAN.md, "Borrowing comparison and default".
@@ -26,17 +26,44 @@ runner and names look the way they do. Dates are 2026.
   - Living: 45 of 45 with borrowing, 20–35 without.
   - Best MSE: slightly worse with borrowing (A12 0.36 and 0.16), not significant.
   - Borrowing on by default from `9187c5c3`. The G13 test now accepts `kept_reclaimed`.
+  - **Reversed:** looking at the table, the user chose the best genome as what counts (best of
+    5 runs: 3×3 0.003175 off against 0.003209 on; 4×4 0.003279 against 0.003473). Borrowing is
+    off by default again from `f42dd27f`. Both levels are to run in the ideal tier, or as
+    future work.
 - **`--seed rep`.** The runner now passes EXAMM's `--seed` as well as `--som_seed`; before, EXAMM's
   own stream was clock-seeded and runs could not be repeated.
 - **Frozen binary.** `build_frozen.sh COMMIT DEST` builds `examm_mt` from `git archive` of a commit,
   without ASan (about 22% faster), outside the shared checkout that other sessions edit. The quick
   tier uses `ablation_2026-12-14/_binary` built from `ad21902f` (borrowing off by default there, so
-  the SOM arms pass `--som_borrow on`).
+  the SOM arms pass `--som_borrow` explicitly).
 - **Quick tier** (user's choice over `minimal`), in `SOMtoy/runs/ablation_2026-12-14`:
   - the 40 island, MAP-Elites and cellular runs started at 05:35 (`queue_after.sh`, which waited
     for the comparison's `results.csv` and saves the runner and repo state in `launch_*`);
-  - the 25 SOM runs (`--borrow on`) start when that runner exits, in the same folder, so the
+  - the 25 SOM runs (`--borrow off`; first queued with `on`, changed before any started) start when that runner exits, in the same folder, so the
     index lists all 65.
+
+## 14 Dec: plain EXAMM pinned; mitigations deferred; no synchronous start in examm_mt
+
+- **Pinned:** `PURE_EXAMM` (`--is_sweet 0 --is_harada_selection 0 --weight_initialize xavier`,
+  EXAMM's defaults) is now on every command of the minimal, sufficient and ideal tiers (110, 420
+  and 1,860 commands).
+  - quick is not pinned: its batch was running, and its SOM arms are launched later from a copy
+    of `ablation.py`. It uses the same defaults.
+  - `run_minimal.sh` dry-runs the batch and refuses to launch if any command lacks
+    `--is_sweet 0 --is_harada_selection 0`. Tested: it passed the real commands and refused one
+    with `--is_sweet 1`.
+- **Harada / SWEET / both:** only 5 Harada runs exist (islands 9×5; wind 2, coal 3, 13 Dec
+  baselines). There are no SWEET and no combined runs, so no comparison was made.
+- **Synchronous start** (evaluate the whole random initial population, then go asynchronous):
+  not implemented in `examm_mt`.
+  - Islands insert untrained fill copies and breed from them at once.
+  - The SOM breeds once anything has been evaluated.
+  - MAP-Elites seeds only while its archive is empty.
+  - J. Karns's `--synchronous` (`68752460`) is a fully generational mode in `examm_mpi.cxx` only,
+    on other branches. `--weight_initialize random` is plain uniform random weights.
+- **Recorded as future work:** the synchronous start is a mitigation of evaluation-time bias,
+  tested at the same level as Harada and SWEET (ideal tier) on the best settings. See
+  ABLATION_PLAN.md, "Future work: evaluation-time-bias mitigations on the best settings".
 
 ## 14 Dec: the paper's minimal design (tier `minimal`)
 

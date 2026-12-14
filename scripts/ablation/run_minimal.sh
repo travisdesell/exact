@@ -14,6 +14,8 @@
 #   stage 2  som_3x3_<best> som_5x9_<best>, at the distance chosen from the 1x3 arms
 #            (rule in ablation.py choose_distance; written to OUT_ROOT/distance_choice.txt)
 #
+# Plain EXAMM in every run: --is_sweet 0 --is_harada_selection 0 (checked before launch), default
+# (Xavier) weight initialisation.
 # Settings: 4 threads x 2 runs at a time (as the baselines and the pilot), the sanitizer-free
 # binary from build_noasan, copied into OUT_ROOT so a rebuild during the batch changes nothing.
 # The batch waits until no other examm_mt runs on this machine (the borrowing pilot) and keeps the
@@ -31,6 +33,19 @@ if [ "$BORROW" != on ] && [ "$BORROW" != off ]; then
 fi
 if [ ! -x "$BUILD" ]; then
     echo "no examm_mt at $BUILD; build it (ABLATION_PLAN.md, 'Faster binary')" >&2
+    exit 1
+fi
+
+# Plain EXAMM: SWEET and Harada stay off in every run. ablation.py pins them (PURE_EXAMM); refuse
+# to launch if any command of the batch lacks them.
+PINNED="--is_sweet 0 --is_harada_selection 0"
+CMDS=$(python3 "$REPO/scripts/ablation/ablation.py" minimal "$OUT" --borrow "$BORROW" --dry-run 2>/dev/null)
+if [ -z "$CMDS" ]; then
+    echo "nothing left to run in $OUT (every run has finished)"
+    exit 0
+fi
+if printf '%s\n' "$CMDS" | grep -v -q -- "$PINNED"; then
+    echo "refusing to launch: a minimal-tier command does not pin '$PINNED'" >&2
     exit 1
 fi
 

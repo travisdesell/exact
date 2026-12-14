@@ -14,7 +14,7 @@ the component is the speciation strategy and its parts:
 | Strategy | islands, MAP-Elites, SOM (and steady state as "no speciation") | How niches are formed and who mates with whom |
 | Number of niches K, at fixed population N = 45 | islands 1, 3, 5, 9, 15; SOM 4, 9, 16, 45 (and 1, 2 in the ideal tier) | Diversity (many small niches) against exploitation (few large ones) |
 | SOM distance | `scaled` (node i's weights scaled by 1/n_i, no global μ), `raw`, `inclusion`; `mixed_raw` and `mixed_scaled` once built | What "similar genomes" means to the map |
-| SOM empty-slot borrowing (G20, S3) | on, off. On by default since `9187c5c3`, chosen by the borrowing comparison (see "Borrowing comparison and default"); off is a design arm | Whether stranded capacity in empty units, rather than the map itself, drives the SOM's results |
+| SOM empty-slot borrowing (G20, S3) | on, off. Off by default (`f42dd27f`), chosen by the best genome in the borrowing comparison (see "Borrowing comparison and default"); on is a design arm, and both levels must run in the ideal tier or as future work | Whether stranded capacity in empty units, rather than the map itself, drives the SOM's results |
 
 Three tiers follow. Each tier's configurations contain the previous tier's, with the same run
 names. So the quick runs become the first 5 replicates of the sufficient tier in the same folder,
@@ -107,8 +107,10 @@ This is the E4 + E6 + E8 + E9 programme in one design.
   - SOM at K ∈ {2, 4, 9, 16, 45} × {raw, inclusion, scaled}. Add `mixed_raw` and
     `mixed_scaled` when built.
   - SOM design ablations at the centre (E7): `--som_sticky`, `--som_partner best`,
-    `--som_no_wraparound`, and the non-default borrowing level (S3).
-  - The non-default borrowing level also at K = 16 and K = 45, where stranding is worst.
+    `--som_no_wraparound`, and borrowing on (S3; off is the default).
+  - Borrowing on also at K = 16 and K = 45, where stranding is worst. **Both borrowing levels
+    must run here** (or, if the ideal tier is not run, as future work): the 14 Dec comparison
+    was too small to settle S3.
 - **Also in the ideal study, not in the runner:**
   - Natural against padded evaluation time (E10, `--pad_evaluation_ms`).
   - Island ring and torus topologies (E8; these need code).
@@ -139,7 +141,7 @@ K × distance.
   - MAP-Elites 9×5.
   - SOM {2×2, 3×3, 4×4} × {scaled, raw, inclusion}.
   - SOM 5×9 scaled (K = N).
-  - The non-default borrowing level at 3×3 and 5×9 scaled (S3: with against without borrowing,
+  - Borrowing on at 3×3 and 5×9 scaled (S3: with against without borrowing,
     at the centre and at K = N, where every empty unit is a lost genome).
   - Cellular EA at the same four grids: `cel_2x2`, `cel_3x3`, `cel_4x4`, `cel_5x9`.
 - **Size:** 460 runs (23 configurations; 420 before the two borrowing arms).
@@ -164,9 +166,12 @@ take part in the nesting check).
 - **No reuse:** baselines are not reused, so every run is fresh.
 - **Plain EXAMM:** every run passes `--is_sweet 0 --is_harada_selection 0 --weight_initialize
   xavier` (`PURE_EXAMM` in `ablation.py`). These are EXAMM's defaults: no selection-bias
-  mitigation, and the default random weight initialisation. SWEET and Harada are kept out of
-  every knob comparison and tested afterwards, on the best settings only (see "Future work: SWEET
-  and Harada on the best settings").
+  mitigation, and the default random weight initialisation. SWEET, Harada and a synchronous start
+  are kept out of every knob comparison and tested afterwards, on the best settings only (see
+  "Future work: evaluation-time-bias mitigations on the best settings"). The sufficient and ideal
+  tiers pin the same flags; quick does not (its batch was already running) but uses the same
+  defaults. `run_minimal.sh` refuses to launch if any command lacks `--is_sweet 0
+  --is_harada_selection 0`.
 
 | Stage | Config | Question |
 |---|---|---|
@@ -178,7 +183,7 @@ take part in the nesting check).
 
 - **Size:** 11 configurations × 10 replicates = 110 runs.
 - **Borrowing:** every SOM arm passes `--som_borrow on|off` explicitly, and the level appears in
-  the name (e.g. `som_1x3_scaled_borrow_on`). The comparison of 14 Dec chose `on` (see
+  the name (e.g. `som_1x3_scaled_borrow_off`). The comparison of 14 Dec chose `off` (see
   "Borrowing comparison and default").
 - **Distance rule for stage 2** (`choose_distance`, fixed before any run):
   - The 1×3 distance with the lowest median final best validation MSE (last
@@ -223,9 +228,9 @@ dataset.
 | `som_3x3_raw`, `som_3x3_inclusion` | Distance metric at the centre |
 | `cel_2x2`, `cel_3x3`, `cel_4x4` | Cellular EA at the SOM's K: one genome per cell, no learned placement |
 
-Every SOM arm here uses borrowing on, the default chosen by the comparison. The quick tier has no
-borrowing arm of its own: the comparison answers that question first, and the sufficient tier tests it
-with 10 replicates.
+Every SOM arm here uses borrowing off, the default chosen by the comparison. The quick tier has no
+borrowing arm of its own: the comparison answered that question first, and the sufficient and ideal
+tiers test both levels.
 
 - **Size:** 13 configurations × 5 replicates = 65 runs.
   - The runner reuses a baseline only if it returned the requested number of genomes (±10), so
@@ -311,7 +316,7 @@ cd ~/Desktop/d2s2/exact && caffeinate -i nohup python3 scripts/ablation/ablation
 ```
 
 To print every command line of a tier without running anything, add `--dry-run`; `--list` prints the tier's configs and their factors. The quick
-tier's 65 command lines, as launched on 14 Dec (frozen `_binary`, SOM arms with `--borrow on`,
+tier's 65 command lines, as launched on 14 Dec (frozen `_binary`, SOM arms with `--borrow off`,
 no reuse), are in `scripts/ablation/commands_quick.txt`. Each run also writes its
 own command line to `command.txt` in its folder, and the batch writes `manifest.txt` (commit,
 binary and settings).
@@ -336,11 +341,10 @@ and leave out `--reuse-from`.
 
 ## Known issues before running
 
-- **Stranded SOM capacity (G20): fixed, borrowing on by default (`ad21902f`, default set in
-  `9187c5c3`).** Without borrowing, at N = 45 on wind, `som_3x3_scaled` kept 20–35 of 45 genomes
+- **Stranded SOM capacity (G20): fix built (`ad21902f`, `--som_borrow on|off`), off by default
+  (`f42dd27f`).** Without borrowing, at N = 45 on wind, `som_3x3_scaled` kept 20–35 of 45 genomes
   alive and `som_4x4_scaled` 20–28 (final populations of the comparison below). With it, every run
-  kept 45. SOM arms pass `--som_borrow on` explicitly, because the frozen binary (`ad21902f`) still
-  defaults to off.
+  kept 45, but the best genome was slightly worse. SOM arms pass `--som_borrow off` explicitly.
 - **CEA (islands of 1) crash: fixed in commit `9324e128`.** It was a
   heap-buffer-overflow in `Island::copy_two_random_genomes`: intra-island crossover on an island
   holding one genome. Now:
@@ -395,19 +399,36 @@ uses one global pool, not lending between lattice neighbours:
 A12 is P(off > on), so above 0.5 favours borrowing for MSE; p is the exact two-sided
 Mann–Whitney U (5 against 5, so the smallest possible p is 0.008).
 
-**Decision: borrowing on by default** (mean A12 = 0.88 on the primary measure).
+Best genome of each setting (best validation MSE over the run; in every run the best genome was
+still alive at the end):
 
-- Borrowing kept the population full and lowered its median MSE on both grids. With 5 seeds
-  neither grid reached p < 0.05.
-- The best genome was slightly worse with borrowing on both grids (not significant). A fuller
-  population spends some of its evaluations on more genomes, which may slow the best line. This
-  is the trade-off S3 has to settle, at the sufficient tier's 10 replicates and full budget.
+| grid | borrowing | best of 5 runs (seed) | mean of the 5 bests | seeds where off beat on |
+|---|---|---|---|---|
+| 3×3 | off | 0.003175 (5) | 0.003438 | 3 of 5 |
+| 3×3 | on | 0.003209 (3) | 0.003568 | |
+| 4×4 | off | 0.003279 (2) | 0.003446 | 4 of 5 |
+| 4×4 | on | 0.003473 (2) | 0.003740 | |
+
+**Decision: borrowing off by default** (`f42dd27f`).
+
+- The rule fixed before the runs used the median MSE of the final population, and on it borrowing
+  won (A12 = 0.88 on both grids, p = 0.056), so `9187c5c3` first made it the default.
+- The user then chose the best genome as the measure that counts, which is also the study's
+  headline measure (`choose_distance` uses it). On it borrowing was slightly worse: mean A12 =
+  0.26 over the two grids, favouring off. So the default went back to off.
+- Neither result is significant with 5 runs a side. A likely reason for the split: with
+  borrowing, 45 genomes share the evaluation budget instead of 20–35, so the best line gets fewer.
+- **Both levels must be run in the ideal tier, or as future work if it is not run.** The
+  sufficient and ideal tiers plan borrowing-on arms (3×3 and 5×9; ideal also K = 16), but
+  `ablation.py` does not have them yet: its `--borrow on|off` sets one level for every SOM arm
+  of a batch. Run them at full budget and 10 replicates, with best MSE as the measure.
 
 **Still to do:**
 
-- Add `--som_borrow off` as a design arm to `ablation.py`: in the ideal tier's `som_design`, and
-  at 3×3 and 5×9 in the sufficient tier.
-- The quick tier runs its SOM arms with `--borrow on` (queued 14 Dec behind the non-SOM arms).
+- Add `--som_borrow on` as the design arm to `ablation.py`: in the ideal tier's `som_design`, at
+  K = 16 and 45, and at 3×3 and 5×9 in the sufficient tier.
+- The quick tier runs its SOM arms with `--borrow off` (queued 14 Dec behind the non-SOM arms;
+  first queued with `--borrow on`, then changed before any SOM run started).
 
 ## Cellular arms
 
@@ -427,21 +448,84 @@ after the SOM grid it matches.
   shape matters once island topologies exist (`--topology torus W H`, task T2 in
   `TOPOLOGY_TASKS.md`). It is then a true cellular EA and the fixed-placement twin of SOM W×H.
 
-## Future work: SWEET and Harada on the best settings
+## Future work: evaluation-time-bias mitigations on the best settings
 
 Decided 14 Dec:
 - **Everything else first, in plain EXAMM.** Every island, MAP-Elites, SOM and cellular
-  comparison runs without SWEET and without Harada selection.
+  comparison runs without SWEET, without Harada selection, and without a synchronous start.
 - **Then a small mitigation ablation.** Once those comparisons show the best island setting and
-  the best SOM setting, add the following to each:
-  - none,
-  - Harada (`--is_harada_selection 1 --harada_selection_ratio R`),
-  - SWEET (`--is_sweet 1`),
-  - possibly both.
+  the best SOM setting, add each mitigation to them:
+  - none;
+  - Harada (`--is_harada_selection 1 --harada_selection_ratio R`);
+  - SWEET (`--is_sweet 1`);
+  - Harada + SWEET;
+  - **ideal tier only:** a synchronous start (below), alone and with the others.
 - **The measure:** how each changes the final population: best and median validation MSE,
   living population and genome size.
-- **Where it runs:** the later "good enough for the paper" (sufficient) runs, at the best
-  parameters only, not crossed with K, distance or borrowing.
+- **Where it runs:** SWEET and Harada in the later "good enough for the paper" (sufficient)
+  runs; the synchronous start at the same level, in the ideal tier. Only at the best parameters,
+  not crossed with K, distance or borrowing.
+
+**Runs that exist (14 Dec):** only Harada, islands 9×5, from the 13 Dec baselines (wind 2,
+coal 3; `SOMtoy/runs/baselines_2026-12-13/*_harada_r*`). There are no SWEET and no Harada + SWEET
+runs, so the three-way comparison cannot be made yet.
+
+### Synchronous start: not in `examm_mt` or `examm_mpi`
+
+What was asked for is a synchronous start:
+- train and evaluate the whole random initial population of every island first;
+- breed nothing until it has all come back;
+- then run asynchronously.
+
+On this branch no strategy does this. Each starts breeding before the first population is
+evaluated:
+- **Islands** (`generate_genome`, `generate_for_initializing_island`):
+  - An empty island gets the seed genome with random weights.
+  - Every genome generated while an island initialises is also inserted at once as an untrained
+    copy (fitness = max). These are the K × S fill copies counted toward `--max_genomes`.
+  - So an island is "full" after S generated genomes. It then breeds from untrained copies and
+    from whichever genomes came back first.
+  - `--start_filled` fills islands with mutated seed copies at construction. It is also untrained,
+    and also not a wait.
+- **SOM** (`is_filling`, `generate_for_filling`):
+  - It generates `fill_size` random-weight seed mutations.
+  - It then breeds from whatever is evaluated by then: it keeps filling only while no genome
+    lives. Nothing untrained is inserted (G5).
+- **MAP-Elites** (`generate_child`):
+  - It hands out seed genomes only while the archive is empty.
+  - After that, it uses mutation only for the first `--me_initial_population` genomes, drawn from
+    the evaluated ones.
+
+**J. Karns's `--synchronous`** (commit `68752460`, Feb 2024, message spelled `--sychronous`)
+is not this either:
+- It is in `mpi/examm_mpi.cxx` only, on branches `dnas`, `josh/simulated-annealing` and
+  `aidan/brown-EEPS-DATA-1720-prj`. It is not on `main` or `diana/topologies`.
+- It makes the whole MPI run generational: every round waits for all workers, then hands out a
+  batch of one genome per worker. It never switches to asynchronous.
+- Its first round is the worker count, not every island's initial population. The island fill
+  (untrained copies inserted at once) still runs underneath it.
+- `examm_mpi.cxx` on this branch has no synchronous mode at all; its `master()` is asynchronous,
+  like `examm_mt`.
+- `--weight_initialize random` is plain uniform random weights (the default is Xavier, also
+  random). It has nothing to do with synchronisation.
+
+**To build (future work, before the ideal tier's mitigation ablation):** a `--synchronous_start`
+flag, off by default so plain EXAMM is unchanged, in both drivers:
+- **Initial population:** every slot of the first population: K × S for islands, N for the SOM,
+  the archive's first genomes for MAP-Elites. Each is the seed with random weights, mutated as
+  in today's fill.
+- **No untrained copies:** while syncing, no untrained copies are inserted, so islands breed
+  only from evaluated genomes.
+- **Barrier:** workers get initial genomes until all are handed out. Then the master waits until
+  every one has been evaluated and inserted.
+- **Then asynchronous:** the normal asynchronous loop takes over (`master()` in `examm_mpi`, the
+  worker loop in `examm_mt`).
+- **Starting point:** Karns's `master_sync` wait-for-all loop can be reused for the barrier in
+  `examm_mpi`. `examm_mt` needs a condition variable on the master mutex.
+- **Logging:** log the barrier's wall time. Idle workers during the barrier are the cost of the
+  mitigation.
+- **Budget:** the initial genomes count toward the budget as evaluated genomes, so returned
+  genomes stay comparable.
 
 ## Future work: mating topologies
 

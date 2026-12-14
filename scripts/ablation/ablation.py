@@ -202,6 +202,14 @@ REPOP = ["--extinction_event_generation_number", "150", "--islands_to_exterminat
 
 DISTANCES = ["scaled", "raw", "inclusion"]
 
+# Plain EXAMM: no selection-bias mitigation (SWEET, Harada off) and EXAMM's default weight
+# initialisation (Xavier). These are the defaults already; a tier that lists them in `fixed_flags`
+# passes them explicitly, so every run's command.txt shows them. Every tier pins them except quick,
+# whose batch was already running when this was added (14 Dec); its runs use the same defaults.
+# SWEET and Harada are tested later, on the best island / SOM settings only (ABLATION_PLAN.md,
+# "Future work: evaluation-time-bias mitigations on the best settings").
+PURE_EXAMM = ["--is_sweet", "0", "--is_harada_selection", "0", "--weight_initialize", "xavier"]
+
 TIERS = {
     # Strategy at N = 45 (isl_9x5 and som_3x3 at K = 9; map_9x5 is 45 cells of 1), the K ladders
     # for islands and SOM (isl_1x45 is K = 1 for both), the distance at the centre K, and the
@@ -226,6 +234,7 @@ TIERS = {
         som=[((w, h), d) for d in DISTANCES for (w, h) in [(2, 2), (3, 3), (4, 4)]] + [((5, 9), "scaled")],
         som_design=[],
         cellular=[(2, 2), (3, 3), (4, 4), (5, 9)],
+        fixed_flags=PURE_EXAMM,
     ),
     # Full ladders, every distance at every K, MAP-Elites at two cell sizes, the SOM design
     # ablations (E7) at the centre, and the cellular EA at every SOM grid (cel_5x9 = 45 islands of
@@ -238,15 +247,10 @@ TIERS = {
         som=[(g, d) for g in [(1, 2), (2, 2), (3, 3), (4, 4), (5, 9)] for d in DISTANCES],
         som_design=["--som_sticky", "--som_partner best", "--som_no_wraparound"],
         cellular=[(1, 2), (2, 2), (3, 3), (4, 4), (5, 9)],
+        fixed_flags=PURE_EXAMM,
     ),
 }
 TIER_ORDER = ["quick", "sufficient", "ideal"]
-
-# Plain EXAMM: no selection-bias mitigation, and EXAMM's own random weight initialisation (Xavier,
-# its default). These are the defaults already; a tier that lists them in `fixed_flags` passes them
-# explicitly, so every run's command.txt shows them. SWEET and Harada are tested later, on the best
-# island / SOM settings only (ABLATION_PLAN.md, "Future work: SWEET and Harada").
-PURE_EXAMM = ["--is_sweet", "0", "--is_harada_selection", "0", "--weight_initialize", "xavier"]
 
 # Tiers outside the nesting chain (check_nesting skips them). A tier may run some SOM grids in a
 # second stage, at the distance that won among its `som` arms on the grid `distance_from`
