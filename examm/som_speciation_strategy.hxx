@@ -403,8 +403,9 @@ class SomSpeciationStrategy : public SpeciationStrategy {
      * do not fit their own unit, fittest first, so up to N genomes live whatever the occupancy.
      * Genomes always stay in their BMU unit; only capacity moves. A genome arriving at an
      * under-full unit reclaims a slot: the worst borrowed genome anywhere is dropped. Must be set
-     * before initialize_population(); later calls are ignored with a warning. On by default: on
-     * wind (3x3 and 4x4, 5 seeds each, 1,000 genomes) it gave the better final population.
+     * before initialize_population(); later calls are ignored with a warning. Off by default: on
+     * wind (3x3 and 4x4, 5 seeds each, 1,000 genomes) borrowing lowered the population's median
+     * MSE but gave a slightly worse best genome (not significant either way).
      */
     void set_borrow_capacity(bool borrow);
     bool get_borrow_capacity() const;
