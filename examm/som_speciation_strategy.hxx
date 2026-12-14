@@ -148,7 +148,7 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     int32_t window_migrations;
     int32_t window_evictions;
     int32_t window_rejected;
-    double window_node_distance;  // sums of the BMU distance components, for mu
+    double window_node_distance;  // sums of the BMU distance components (node vs edge share)
     double window_edge_distance;
 
     // Membership (G8, D8): after each insert, move every genome to its current BMU and trim
@@ -223,9 +223,6 @@ class SomSpeciationStrategy : public SpeciationStrategy {
         int32_t _num_mutations, double _learning_rate, double _neighborhood_radius, double _learning_rate_decay,
         double _radius_decay, int32_t _compress_interval, const vector<string>& _possible_node_types
     );
-
-    /** Weight mu on the normalised node block against the edge block (default 1.0, scaled only). */
-    void set_node_block_weight(double mu);
 
     /**
      * Descriptor encoding and distance (--som_distance): scaled (default), raw or inclusion;

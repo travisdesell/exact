@@ -335,11 +335,7 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
         strategy->set_population_size(population_size);
     }
 
-    double node_block_weight = 1.0;
-    get_argument(arguments, "--som_node_block_weight", false, node_block_weight);
-    strategy->set_node_block_weight(node_block_weight);
-
-    // Descriptor distance (D3): scaled (per-node normalised weights, mu), raw (plain L2 over all
+    // Descriptor distance (D3): scaled (node i's weights scaled by 1/n_i), raw (plain L2 over all
     // weights) or inclusion (L2 over 0/1 presence of each node and edge innovation).
     string distance_name = "scaled";
     get_argument(arguments, "--som_distance", false, distance_name);

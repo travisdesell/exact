@@ -156,7 +156,7 @@ string SomSpeciationStrategy::map_log_header() {
     return "Evaluated,Wall_Seconds,Living,Occupied_Units,Max_Unit_Share,Quantisation_Error,Topographic_Error,"
            "Misfiled_Share,Window_Inserts,Window_Migrations,Window_Evictions,Window_Rejected,"
            "Window_Reassign_Moves,Window_Reassign_Evictions,Mean_Node_Distance,Mean_Edge_Distance,"
-           "Node_Block_Weight,Node_Vector_Size,Edge_Vector_Size,Alpha,Sigma,SOM_Insert_Seconds,SOM_Select_Seconds,"
+           "Node_Vector_Size,Edge_Vector_Size,Alpha,Sigma,SOM_Insert_Seconds,SOM_Select_Seconds,"
            "SOM_Health_Seconds,SOM_Reassign_Seconds,SOM_Share_Of_Wall";
 }
 
@@ -905,11 +905,6 @@ void SomSpeciationStrategy::initialize_population(function<void(int32_t, RNN_Gen
     );
 }
 
-void SomSpeciationStrategy::set_node_block_weight(double mu) {
-    vector_space.set_node_block_weight(mu);
-    Log::info("SOM node-block weight mu=%f\n", mu);
-}
-
 void SomSpeciationStrategy::set_distance_mode(SomDistanceMode mode) {
     if (population_initialized) {
         Log::warning("SOM distance mode set after the population was initialised; ignored\n");
@@ -919,12 +914,6 @@ void SomSpeciationStrategy::set_distance_mode(SomDistanceMode mode) {
         return;
     }
     Log::info("SOM distance mode: %s\n", SomVectorSpace::distance_mode_name(mode));
-    if (mode != SOM_DISTANCE_SCALED && vector_space.get_node_block_weight() != 1.0) {
-        Log::warning(
-            "SOM node-block weight mu=%f is only used by the scaled distance; ignored under '%s'\n",
-            vector_space.get_node_block_weight(), SomVectorSpace::distance_mode_name(mode)
-        );
-    }
 }
 
 void SomSpeciationStrategy::set_population_size(int32_t n) {
@@ -1193,7 +1182,7 @@ void SomSpeciationStrategy::write_map_health() {
                << health.misfiled_share << "," << window_inserts << "," << window_migrations << ","
                << window_evictions << "," << window_rejected << "," << window_reassign_moves << ","
                << window_reassign_evictions << "," << mean_node << "," << mean_edge << ","
-               << vector_space.get_node_block_weight() << "," << vector_space.get_node_vector_size() << ","
+               << vector_space.get_node_vector_size() << ","
                << vector_space.get_edge_vector_size() << "," << current_alpha() << "," << current_sigma() << ","
                << som_insert_seconds << "," << som_select_seconds << "," << som_health_seconds << ","
                << som_reassign_seconds << "," << (wall > 0.0 ? som_seconds / wall : 0.0) << std::endl;
@@ -1250,7 +1239,7 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
     vector_space.encode_genome(genome, node_vector, edge_vector);
 
     int32_t bmu = find_bmu(node_vector, edge_vector);
-    // Both blocks separately, so the node-block weight mu can be chosen from runs.
+    // Both blocks separately, to see how much of the distance each contributes.
     double bmu_node_distance = vector_space.node_distance(units[bmu].node_vector, node_vector);
     double bmu_edge_distance = vector_space.edge_distance(units[bmu].edge_vector, edge_vector);
     double bmu_distance = vector_space.combine(bmu_node_distance, bmu_edge_distance);
@@ -1260,9 +1249,8 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
 
     // G16: per-insert lines are debug only; the genome log replaces them.
     Log::debug(
-        "SOM insert: BMU=%d (row=%d col=%d) distance=%f (node=%f edge=%f mu=%f) fitness=%f\n", bmu, row_of(bmu),
-        col_of(bmu), bmu_distance, bmu_node_distance, bmu_edge_distance, vector_space.get_node_block_weight(),
-        genome->get_fitness()
+        "SOM insert: BMU=%d (row=%d col=%d) distance=%f (node=%f edge=%f) fitness=%f\n", bmu, row_of(bmu),
+        col_of(bmu), bmu_distance, bmu_node_distance, bmu_edge_distance, genome->get_fitness()
     );
 
     // What the unit holds before the insert, to tell evictions and duplicate replacements apart.

@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -195,6 +196,20 @@ static void test_node_weight_normalisation() {
     double d_both = SomVectorSpace::node_block_distance(base, both_differ, counts);
     check(std::fabs(d_both - delta * std::sqrt(2.0)) < 1e-12, "two differing nodes add in quadrature");
 
+    // mu_i = 1 / n_i is taken per node slice: weights at a slice boundary are scaled by their own
+    // node's count, never a neighbour's. Layout {1, 3, 2}: slots 0 | 1 2 3 | 4 5.
+    const vector<int32_t> mixed_counts = {1, 3, 2};
+    vector<double> zeros(6, 0.0);
+    auto one_slot = [&](size_t slot) {
+        vector<double> v = zeros;
+        v[slot] = delta;
+        return SomVectorSpace::node_block_distance(zeros, v, mixed_counts);
+    };
+    check(std::fabs(one_slot(0) - delta) < 1e-12, "slot 0 belongs to the 1-weight node: mu = 1");
+    check(std::fabs(one_slot(1) - delta / std::sqrt(3.0)) < 1e-12, "first slot of the 3-weight node: mu = 1/3");
+    check(std::fabs(one_slot(3) - delta / std::sqrt(3.0)) < 1e-12, "last slot of the 3-weight node: mu = 1/3");
+    check(std::fabs(one_slot(4) - delta / std::sqrt(2.0)) < 1e-12, "first slot of the 2-weight node: mu = 1/2");
+
     // Edges stay unnormalised: one weight each, plain L2.
     SomVectorSpace space;
     vector<double> edge_a = {0.0, 0.0};
@@ -202,11 +217,10 @@ static void test_node_weight_normalisation() {
     vector<double> no_nodes;
     check(std::fabs(space.distance(no_nodes, edge_a, no_nodes, edge_b) - 5.0) < 1e-12, "edge block is plain L2");
 
-    // mu scales only the node block.
-    space.set_node_block_weight(2.0);
+    // No global coefficient: the node and edge components simply add.
     vector<double> node_a = {0.0};
     vector<double> node_b = {1.0};
-    check(std::fabs(space.distance(node_a, edge_a, node_b, edge_b) - (2.0 * 1.0 + 5.0)) < 1e-12, "mu weights the node block only");
+    check(std::fabs(space.distance(node_a, edge_a, node_b, edge_b) - (1.0 + 5.0)) < 1e-12, "scaled: node + edge");
 }
 
 static void encode_in_mode(
@@ -228,6 +242,56 @@ static vector<double> concat(const vector<double>& a, const vector<double>& b) {
     return out;
 }
 
+// The stored per-slot scales must be exactly n_i copies of 1 / n_i per node, in catalog order,
+// and as long as the node vector, after every expand and compress.
+static void check_slot_scales(const SomVectorSpace& space, const string& context) {
+    const vector<double>& scales = space.get_node_slot_scales();
+    check(scales.size() == space.get_node_vector_size(), context + ": slot scales as long as the node vector");
+    check(scales == SomVectorSpace::slot_scales_for(space.get_node_weight_counts()),
+          context + ": slot k of node i holds 1 / n_i");
+}
+
+static void test_flat_matches_reference() {
+    print_stage_header("Flat per-slot scales vs per-node reference");
+
+    std::minstd_rand0 rng(20261214);
+    std::uniform_int_distribution<int32_t> nodes_dist(1, 40), count_dist(0, 12), extra_dist(-3, 3);
+    std::uniform_real_distribution<double> weight_dist(-2.0, 2.0);
+
+    int32_t trials = 2000;
+    double worst_relative = 0.0;
+    bool all_close = true;
+    for (int32_t t = 0; t < trials; t++) {
+        vector<int32_t> counts((size_t) nodes_dist(rng));
+        size_t layout = 0;
+        for (int32_t& c : counts) {
+            c = count_dist(rng);  // 0 included: a node with no weights takes no slots
+            layout += (size_t) c;
+        }
+        // Vectors a little shorter or longer than the layout exercise both tails.
+        size_t len_a = (size_t) std::max<int64_t>(0, (int64_t) layout + extra_dist(rng));
+        size_t len_b = (size_t) std::max<int64_t>(0, (int64_t) layout + extra_dist(rng));
+        vector<double> a(len_a), b(len_b);
+        for (double& x : a) x = weight_dist(rng);
+        for (double& x : b) x = weight_dist(rng);
+
+        double reference = SomVectorSpace::node_block_distance(a, b, counts);
+        double flat = SomVectorSpace::weighted_squared_distance(a, b, SomVectorSpace::slot_scales_for(counts));
+        double relative = std::fabs(flat - reference) / std::max(1.0, reference);
+        worst_relative = std::max(worst_relative, relative);
+        if (relative > 1e-12) {
+            all_close = false;
+        }
+    }
+    Log::info("flat vs reference over %d random layouts: worst relative difference %.3e\n", trials, worst_relative);
+    check(all_close, "flat per-slot distance equals the per-node reference (relative 1e-12) on random layouts");
+
+    // The {1, 3, 2} layout spelled out.
+    vector<double> expected = {1.0, 1.0 / 3, 1.0 / 3, 1.0 / 3, 0.5, 0.5};
+    check(SomVectorSpace::slot_scales_for({1, 3, 2}) == expected, "slot_scales_for({1,3,2}) = [1, 1/3, 1/3, 1/3, 1/2, 1/2]");
+    check(SomVectorSpace::slot_scales_for({2, 0, 1}) == vector<double>({0.5, 0.5, 1.0}), "zero-weight node takes no slot");
+}
+
 static void test_distance_modes() {
     print_stage_header("Distance modes: scaled / raw / inclusion");
 
@@ -243,10 +307,8 @@ static void test_distance_modes() {
     vector<double> node_a = {0.0}, node_b = {1.0}, edge_a = {0.0, 0.0}, edge_b = {3.0, 4.0};
     SomVectorSpace scaled_space, raw_space;
     raw_space.set_distance_mode(SOM_DISTANCE_RAW);
-    scaled_space.set_node_block_weight(2.0);
-    raw_space.set_node_block_weight(2.0);
-    check(std::fabs(scaled_space.distance(node_a, edge_a, node_b, edge_b) - (2.0 * 1.0 + 5.0)) < 1e-12, "scaled: mu * node + edge");
-    check(std::fabs(raw_space.distance(node_a, edge_a, node_b, edge_b) - std::sqrt(1.0 + 25.0)) < 1e-12, "raw: L2 of concatenation, mu ignored");
+    check(std::fabs(scaled_space.distance(node_a, edge_a, node_b, edge_b) - (1.0 + 5.0)) < 1e-12, "scaled: node + edge");
+    check(std::fabs(raw_space.distance(node_a, edge_a, node_b, edge_b) - std::sqrt(1.0 + 25.0)) < 1e-12, "raw: L2 of concatenation");
 
     // An LSTM seed: hidden nodes are gated (several weights each).
     WeightRules* weight_rules = new WeightRules();
@@ -321,7 +383,7 @@ static void test_distance_modes() {
     double scaled_d = space.distance(n1, e1, n2, e2);
     double scaled_expected = space.node_block_distance(n1, n2) + SomVectorSpace::euclidean(e1, e2);
     Log::info("scaled distance after weight change = %f\n", scaled_d);
-    check(std::fabs(scaled_d - scaled_expected) < 1e-9, "scaled: unchanged formula, node_block_distance + edge L2 (mu = 1)");
+    check(std::fabs(scaled_d - scaled_expected) < 1e-9, "scaled: node_block_distance + edge L2");
     check(space.node_distance(n1, n2) < SomVectorSpace::euclidean(n1, n2), "scaled: node block smaller than raw L2 when gated nodes differ");
 
     // --- Disable the gated node on g2 only ---
@@ -454,6 +516,7 @@ static void test_genome_scenario() {
     bool grew = space.expand_from_genome(genome1, units);
     report_expand(grew, "expand_from_genome(genome1)");
     check(grew, "first expand registers seed innovations");
+    check_slot_scales(space, "after first expand");
 
     // Sentinel so later expands prove existing entries are preserved and only the tail is zero-padded.
     if (!units[0].node_vector.empty()) {
@@ -514,6 +577,7 @@ static void test_genome_scenario() {
     print_catalog(space);
     print_unit("unit[0] after mutate-expand", units[0]);
     print_unit("unit[1] after mutate-expand", units[1]);
+    check_slot_scales(space, "after mutate-expand");
 
     if (grew) {
         check(space.get_node_vector_size() + space.get_edge_vector_size() > node_size_before + edge_size_before,
@@ -626,6 +690,7 @@ static void test_genome_scenario() {
     check(!shared_still_present, "shared disabled innovation removed from catalog");
     check(units[0].node_vector.size() == space.get_node_vector_size(), "units resized with compressed catalog");
     check(units[1].node_vector.size() == space.get_node_vector_size(), "all units match compressed node size");
+    check_slot_scales(space, "after Stage D compress");
 
     // Re-encode after compress; vectors should be shorter.
     encode_pair(space, genome1, genome2, n1, e1, n2, e2);
@@ -672,6 +737,7 @@ int main(int argc, char** argv) {
     test_som_unit_methods();
     test_euclidean_distance();
     test_node_weight_normalisation();
+    test_flat_matches_reference();
     test_distance_modes();
     test_genome_scenario();
 
