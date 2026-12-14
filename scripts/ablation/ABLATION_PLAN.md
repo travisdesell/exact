@@ -232,7 +232,27 @@ Every SOM arm here uses borrowing off, the default chosen by the comparison. The
 borrowing arm of its own: the comparison answered that question first, and the sufficient and ideal
 tiers test both levels.
 
-- **Size:** 13 configurations × 5 replicates = 65 runs.
+**Extension (14 Dec, `quick_extra` in `ablation.py`):** the 65 runs above finished at 16:29 but
+lacked arms the user needed. Five more configs, N = 45 in each, 5 replicates, in the same folder
+(`ablation_2026-12-14`) with the same frozen binary and `--borrow off`. This extends quick and is
+not the minimal tier, which is not launched.
+
+| Config | Question it answers |
+|---|---|
+| `isl_5x9` | Island ladder at K = 5 |
+| `map_3x3c5` | MAP-Elites with 9 cells of 5, against `map_9x5` (45 cells of 1) |
+| `som_1x3_raw` | SOM at K = 3 (15 genomes per unit on average), raw distance, against `isl_3x15` |
+| `som_5x9_raw` | SOM at K = 45 (one genome per unit on average), raw distance, against `map_9x5` and `cel_5x9` |
+| `cel_5x9` | Cellular EA at N = 45 (the user's "cel 45×1": 45 islands of 1, fully connected) |
+
+- 25 runs, launched 17:51. With 2 at a time and about 1,000–1,300 s per run, that is roughly 4 h.
+- These runs pin `--is_sweet 0 --is_harada_selection 0 --weight_initialize xavier`. The first 65
+  runs did not pass these flags, but they are EXAMM's defaults (checked in `process_arguments.cxx`
+  and `weight_rules.cxx`), so every run in the folder uses the same settings.
+- `index.csv` now keeps the rows of earlier batches in the same folder (`write_index` merges by
+  folder name), so it lists all 90 runs.
+
+- **Size:** 13 configurations × 5 replicates = 65 runs (90 with the extension).
   - The runner reuses a baseline only if it returned the requested number of genomes (±10), so
     coal baselines at 2,000 are not reused for a 5,000-genome coal budget.
   - 4 runs are reused from the baselines: `isl_1x45` r1–r2 (baseline `ss`) and `isl_9x5` r1–r2 (baseline `islands`). `wind_ss_r3` was
