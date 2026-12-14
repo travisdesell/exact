@@ -21,6 +21,7 @@ using std::string;
 using std::vector;
 
 #include "island.hxx"
+#include "niche_topology.hxx"
 #include "rnn/rnn_genome.hxx"
 #include "som_unit.hxx"
 #include "som_vector_space.hxx"
@@ -48,15 +49,52 @@ using std::vector;
  *   - with P(mutation): mutate a random genome of t;
  *   - otherwise crossover. With p_intra of crossovers both parents come from t (needs
  *     >= 2 genomes there); the rest take a random genome of t and a partner from the
- *     mating pool: occupied units u != t with lattice distance d(t, u) <= r, where r
- *     widens from mating_radius until the pool is non-empty. No partner anywhere ->
- *     mutation. Units do not need to be full to breed.
+ *     mating pool: the occupied out-neighbours of t in the mating topology (T3,
+ *     --som_mating_topology, a NicheTopology over the units). Units do not need to be
+ *     full to breed. If no neighbour is occupied, the fallback (--topology_fallback) is
+ *       widen (default): grow the pool one step at a time until it holds an occupied
+ *         unit; no occupied unit reachable -> mutation (no_partner_mutation);
+ *       intra: intra-unit crossover if t holds >= 2 genomes, else mutation;
+ *       mutation: mutation.
  *   - partner = a random genome of the pool (default) or the best genome of a random
  *     pool unit (island rule, for the ablation).
+ *
+ * The default topology is lattice <width> <height> <mating_radius> wrap|bounded: every unit
+ * within Manhattan distance r, as before T3. With widen, a lattice topology widens the radius
+ * r, r+1, r+2, ... on the unit grid (the pre-T3 loop); every other topology widens by hops
+ * 2, 3, ... along its own edges. So default runs reproduce pre-T3 runs exactly, and an explicit
+ * "lattice w h r" equals --som_mating_radius r, with one exception kept for identity: with a
+ * --som_mating_radius above the lattice diameter the implicit default keeps the pre-T3 empty
+ * pool (every inter draw takes the fallback), while an explicit "lattice w h r" pools every
+ * other unit. With r = 1 that never happens on a grid of >= 2 units.
+ *
+ * The mating topology only decides who may mate. The learning neighbourhood (sigma, which
+ * prototypes move on an insert) and the map health metrics stay on the lattice and
+ * --som_no_wraparound, whatever the topology.
+ *
+ * For an islands-vs-SOM comparison at matched operator rates, set --som_p_intra 0.6667
+ * (intra 0.20, inter 0.10 of children, as islands) and --som_partner best (the best genome of
+ * the other niche, the island partner rule).
+ *
  * Lattice distances wrap around (2D torus, D2) unless wraparound is switched off:
  * Euclidean for the learning kernel, Manhattan for the mating radius.
  */
 enum SomPartnerRule { SOM_PARTNER_RANDOM = 0, SOM_PARTNER_BEST = 1 };
+
+/**
+ * What an inter-unit crossover does when no neighbour of the target unit in the mating topology
+ * is occupied (--topology_fallback). SOM-local for now; the island strategy (T2) has the same flag
+ * name and values, but the SOM default is widen (pre-T3 behaviour) where the islands' is intra.
+ */
+enum SomTopologyFallback { SOM_FALLBACK_WIDEN = 0, SOM_FALLBACK_INTRA = 1, SOM_FALLBACK_MUTATION = 2 };
+
+/** Why a child's partner did not come from the target's direct neighbours (Fallback column). */
+enum SomFallbackReason {
+    SOM_REASON_NONE = 0,      // no fallback: not an inter draw, or a partner among the neighbours
+    SOM_REASON_WIDENED = 1,   // widen found a partner beyond the direct neighbours
+    SOM_REASON_INTRA = 2,     // no partner: intra-unit crossover instead
+    SOM_REASON_MUTATION = 3,  // no partner: mutation instead (logged as no_partner_mutation)
+};
 
 /** How a child was bred, recorded at generation and written to the genome log on insert (G13). */
 enum SomOperator {
@@ -72,6 +110,8 @@ struct SomGenerationRecord {
     SomOperator op;
     int32_t target_unit;   // -1 while filling
     int32_t partner_unit;  // inter crossover only, else -1
+    int32_t partner_hops;  // hops from target to partner in the mating topology, else -1
+    SomFallbackReason fallback;
 };
 
 /** Map health at one moment, computed over the living genomes (G14). */
@@ -114,9 +154,23 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     minstd_rand0 som_generator;
     bool population_initialized;
 
-    int32_t mating_radius;       // starting lattice radius r for the inter-unit partner
+    int32_t mating_radius;       // r of the default mating topology, lattice w h r
     SomPartnerRule partner_rule;
-    bool wraparound;             // torus (true) or bounded grid
+    bool wraparound;             // torus (true) or bounded grid: learning kernel, map health, default topology
+
+    // T3: who may mate. NULL until initialize_population() or set_parent_selection() builds the
+    // default lattice; set_mating_topology() replaces it and is never overwritten after that.
+    NicheTopology* mating_topology;
+    bool explicit_topology;
+    SomTopologyFallback topology_fallback;
+    void build_default_topology();
+    int32_t lattice_diameter() const;
+    /**
+     * True when the implicit default lattice has a radius above the lattice diameter. The pre-T3
+     * loop gave an empty pool then (every inter draw fell back), while "lattice w h r" pools every
+     * other unit; copy_partner keeps the old empty pool for the implicit default only.
+     */
+    bool legacy_empty_pool() const;
 
     // Operators actually used, for the strategy log (Patterson et al. saw crossover run far
     // below its configured rate, so the realised rates are logged, not assumed).
@@ -124,7 +178,8 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     int32_t count_intra_crossover;
     int32_t count_inter_crossover;
     int32_t count_no_partner;     // inter crossover drawn but no partner anywhere -> mutation
-    int32_t count_pool_widened;   // partner found only after widening r
+    int32_t count_pool_widened;   // partner found only after widening (widen fallback)
+    int32_t count_fallback_intra;  // no partner, intra-unit crossover instead (intra fallback)
 
     // Logging (G13, G14). Files are opened by set_log_directory(); NULL means no CSV output.
     ofstream* genome_log;
@@ -190,9 +245,14 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     vector<RNN_Genome*> collect_living_genomes() const;
     vector<int32_t> unit_sizes() const;
 
-    /** A copy of a partner for target_unit from its mating pool, or NULL if no other unit is occupied. */
+    /**
+     * A copy of a partner for target_unit from its mating pool, or NULL if the pool is empty
+     * (after widening, under widen). partner_unit, partner_hops and widened describe the draw
+     * (-1, -1, false when NULL).
+     */
     RNN_Genome* copy_partner(
-        int32_t target_unit, uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator
+        int32_t target_unit, uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
+        int32_t& partner_unit, int32_t& partner_hops, bool& widened
     );
 
     int32_t fill_size() const;
@@ -265,6 +325,23 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     void set_parent_selection(int32_t radius, SomPartnerRule rule, bool wrap);
 
     /**
+     * T3 (--som_mating_topology): the mating topology over the units, from a NicheTopology spec
+     * such as {"ring"}, {"torus", "3", "3"} or {"lattice", "3", "3", "1", "bounded"} (lattice is
+     * width first, as units are). Exits via Log::fatal on a bad spec. seed only matters for
+     * random graphs. Overrides the default lattice from set_parent_selection(), before or after.
+     */
+    void set_mating_topology(const vector<string>& spec, uint32_t seed = 1);
+    /** The current mating topology (builds the default lattice if none is set yet). */
+    const NicheTopology& get_mating_topology();
+
+    /** T3 (--topology_fallback widen|intra|mutation): see SomTopologyFallback. Default widen. */
+    void set_topology_fallback(SomTopologyFallback fallback);
+    SomTopologyFallback get_topology_fallback() const;
+    static bool parse_topology_fallback(const string& name, SomTopologyFallback& fallback);
+    static const char* topology_fallback_name(SomTopologyFallback fallback);
+    static const char* fallback_reason_name(SomFallbackReason reason);
+
+    /**
      * G9: fix the total population N and split it over the K units, N/K each, the first
      * N mod K units holding one more. Overrides the per-unit niche size given to the
      * constructor (which otherwise sets N = K * niche size). Must be called before
@@ -285,6 +362,7 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     int32_t get_count_inter_crossover() const;
     int32_t get_count_no_partner() const;
     int32_t get_count_pool_widened() const;
+    int32_t get_count_fallback_intra() const;
 
     ~SomSpeciationStrategy();
 
@@ -372,6 +450,20 @@ class SomSpeciationStrategy : public SpeciationStrategy {
         int32_t* used_radius
     );
 
+    /**
+     * T3: occupied out-neighbours of target in topology, ascending. If there are none and widen
+     * is true, the pool grows one step at a time until it holds an occupied unit: on a
+     * "lattice w h r [mode]" topology every occupied unit within Manhattan r+1, r+2, ... (the
+     * steps of mating_pool_units), on any other topology every occupied unit within 2, 3, ...
+     * hops. widened (if not NULL) is set when the pool needed a step beyond the neighbours.
+     * hops_from_target (if not NULL) receives the hop distance of every unit from target along
+     * the topology's edges (0 for target, -1 unreachable).
+     */
+    static vector<int32_t> topology_pool_units(
+        const NicheTopology& topology, int32_t target, const vector<int32_t>& unit_sizes, bool widen,
+        bool* widened, vector<int32_t>* hops_from_target
+    );
+
     int32_t get_generated_genomes() const override;
     int32_t get_evaluated_genomes() const override;
 
@@ -388,6 +480,9 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     ) override;
 
     void print(string indent = "") const override;
+
+    /** End of run (INFO): mating topology, fallback and the operator / fallback counts. */
+    void log_run_summary() const override;
 
     string get_strategy_information_headers() const override;
     string get_strategy_information_values() const override;
