@@ -56,6 +56,16 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     double harada_selection_ratio;
     int32_t is_sweet;
 
+    // Early start (--seed_islands): only the first seed_islands empty islands start from the seed
+    // genome; every other empty island is filled with offspring of genomes on the islands that
+    // already hold some, so mutation and crossover start before every island has had a seed.
+    int32_t seed_islands;     // 0 = every island starts from the seed (the original behaviour)
+    int32_t seeds_generated;  // fresh seed genomes handed out so far
+
+    // Islands holding one genome (cellular EA, --island_size 1) cannot supply two parents.
+    int32_t intra_redirected_inter;     // intra-island crossover drawn, done as inter-island
+    int32_t intra_redirected_mutation;  // intra-island crossover drawn, no partner anywhere: mutation
+
     // bool seed_genome_was_minimal; /**< is true if we passed in a minimal genome (i.e., are not using transfer
     // learning) */
 
@@ -209,7 +219,16 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     );
     RNN_Genome* generate_for_initializing_island(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
-        function<void(int32_t, RNN_Genome*)>& mutate
+        function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
+    );
+    /**
+     * Fills an empty island with an offspring of genomes on the other non-empty islands: a mutated
+     * copy of a random genome (with the mutation rate), else a crossover of a random genome from one
+     * island with the best genome of another. NULL if no other island holds a genome.
+     */
+    RNN_Genome* generate_from_other_islands(
+        uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
+        function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
     );
     RNN_Genome* generate_for_repopulating_island(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
@@ -293,6 +312,12 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     RNN_Genome* get_seed_genome();
 
     void set_erased_islands_status();
+
+    /** Only the first n empty islands start from the seed genome; 0 (default) = all of them. */
+    void set_seed_islands(int32_t n);
+    int32_t get_intra_redirected_inter() const;
+    int32_t get_intra_redirected_mutation() const;
+
     void initialize_population(function<void(int32_t, RNN_Genome*)>& mutate);
     void repopulate();
 

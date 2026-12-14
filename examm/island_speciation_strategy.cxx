@@ -1,11 +1,13 @@
 #include <functional>
 using std::function;
 
+#include <algorithm>
 #include <chrono>
 
 // #include <iostream>
 
 #include <random>
+#include <utility>
 
 using std::minstd_rand0;
 using std::uniform_real_distribution;
@@ -89,6 +91,17 @@ IslandSpeciationStrategy::IslandSpeciationStrategy(
     is_harada_selection = _is_harada_selection;
     harada_selection_ratio = _harada_selection_ratio;
     is_sweet = _is_sweet;
+    seed_islands = 0;
+    seeds_generated = 0;
+    intra_redirected_inter = 0;
+    intra_redirected_mutation = 0;
+    if (max_island_size == 1) {
+        Log::info(
+            "Island Strategy: islands of one genome (cellular): no intra-island crossover, mutation %.2f, inter-island "
+            "crossover %.2f\n",
+            mutation_rate, 1.0 - mutation_rate
+        );
+    }
     Log::info("Is this harada selection %d\n", is_harada_selection);
     Log::info("The harada selection ratio %f\n", harada_selection_ratio);
     Log::info("Is this SWEET selection %d\n", is_sweet);
@@ -102,6 +115,25 @@ void IslandSpeciationStrategy::initialize_population(function<void(int32_t, RNN_
         }
         islands.push_back(new_island);
     }
+}
+
+void IslandSpeciationStrategy::set_seed_islands(int32_t n) {
+    seed_islands = n;
+    if (seed_islands > 0 && seed_islands < number_of_islands) {
+        Log::info(
+            "Island Strategy: %d of %d islands start from the seed genome; the rest are filled with offspring of "
+            "genomes on the other islands\n",
+            seed_islands, number_of_islands
+        );
+    }
+}
+
+int32_t IslandSpeciationStrategy::get_intra_redirected_inter() const {
+    return intra_redirected_inter;
+}
+
+int32_t IslandSpeciationStrategy::get_intra_redirected_mutation() const {
+    return intra_redirected_mutation;
 }
 
 int32_t IslandSpeciationStrategy::get_generated_genomes() const {
@@ -293,11 +325,19 @@ vector<int32_t> IslandSpeciationStrategy::rank_islands() {
 }
 
 RNN_Genome* IslandSpeciationStrategy::generate_for_initializing_island(
-    uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, function<void(int32_t, RNN_Genome*)>& mutate
+    uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, function<void(int32_t, RNN_Genome*)>& mutate,
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
 ) {
     Island* current_island = islands[generation_island];
     RNN_Genome* new_genome = NULL;
-    if (current_island->size() == 0) {
+    if (current_island->size() == 0 && seed_islands > 0 && seeds_generated >= seed_islands) {
+        // Early start: enough islands were seeded, so fill this one from the others.
+        new_genome = generate_from_other_islands(rng_0_1, generator, mutate, crossover);
+    }
+    if (new_genome != NULL) {
+        Log::info("Island %d: empty island filled with an offspring of other islands\n", generation_island);
+    } else if (current_island->size() == 0) {
+        seeds_generated++;
         Log::info("Island %d: starting island with minimal genome\n", generation_island);
         new_genome = seed_genome->copy();
         new_genome->initialize_randomly();
@@ -381,7 +421,7 @@ RNN_Genome* IslandSpeciationStrategy::generate_genome(
 
     if (current_island->is_initializing()) {
         // islands could start with full of mutated seed genomes, it can be used with or without transfer learning
-        new_genome = generate_for_initializing_island(rng_0_1, generator, mutate);
+        new_genome = generate_for_initializing_island(rng_0_1, generator, mutate, crossover);
     } else if (current_island->is_full()) {
         new_genome = generate_for_filled_island(rng_0_1, generator, mutate, crossover);
     } else if (current_island->is_repopulating()) {
@@ -440,6 +480,50 @@ int32_t IslandSpeciationStrategy::get_other_full_island(
     return other_island;
 }
 
+RNN_Genome* IslandSpeciationStrategy::generate_from_other_islands(
+    uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, function<void(int32_t, RNN_Genome*)>& mutate,
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
+) {
+    vector<int32_t> donors;
+    for (int32_t i = 0; i < number_of_islands; i++) {
+        if (i != generation_island && islands[i]->size() > 0) {
+            donors.push_back(i);
+        }
+    }
+    if (donors.empty()) {
+        return NULL;
+    }
+
+    RNN_Genome* genome = NULL;
+    for (int32_t attempt = 0; attempt < 10 && genome == NULL; attempt++) {
+        int32_t first = donors[std::min((int32_t) (rng_0_1(generator) * donors.size()), (int32_t) donors.size() - 1)];
+        if (donors.size() == 1 || rng_0_1(generator) < mutation_rate) {
+            islands[first]->copy_random_genome(rng_0_1, generator, &genome);
+            mutate(num_mutations, genome);
+        } else {
+            int32_t second = first;
+            while (second == first) {
+                second = donors[std::min((int32_t) (rng_0_1(generator) * donors.size()), (int32_t) donors.size() - 1)];
+            }
+            RNN_Genome* parent1 = NULL;
+            islands[first]->copy_random_genome(rng_0_1, generator, &parent1);
+            RNN_Genome* parent2 = islands[second]->get_best_genome()->copy();
+            // the first parent is the more fit one, as in inter-island crossover
+            if (parent1->get_fitness() > parent2->get_fitness()) {
+                std::swap(parent1, parent2);
+            }
+            genome = crossover(parent1, parent2);
+            delete parent1;
+            delete parent2;
+        }
+        if (genome != NULL && genome->outputs_unreachable()) {
+            delete genome;
+            genome = NULL;
+        }
+    }
+    return genome;
+}
+
 RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
     uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, function<void(int32_t, RNN_Genome*)>& mutate,
     function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
@@ -447,6 +531,27 @@ RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
     Island* island = islands[generation_island];
     RNN_Genome* genome;
     double r = rng_0_1(generator);
+
+    // An island of one genome (cellular EA, or an island down to one genome) cannot supply two
+    // distinct parents, and inter-island crossover needs another full island. When intra-island
+    // crossover is drawn but impossible it becomes inter-island crossover, or mutation if no
+    // other island is full (e.g. early in a run, when this is the only full island).
+    bool can_intra = island->size() >= 2;
+    bool can_inter = island->is_full() && number_filled_islands() > 1;
+    bool intra_drawn = island->is_full() && r >= mutation_rate && (r < intra_island_crossover_rate || !can_inter);
+    if (intra_drawn && !can_intra) {
+        if (can_inter) {
+            intra_redirected_inter++;
+            r = intra_island_crossover_rate;  // lands in the inter-island branch below
+        } else {
+            intra_redirected_mutation++;
+            r = 0.0;  // lands in the mutation branch below
+        }
+        Log::info(
+            "Island %d: holds %d genome(s), intra-island crossover redirected (%d to inter, %d to mutation so far)\n",
+            generation_island, island->size(), intra_redirected_inter, intra_redirected_mutation
+        );
+    }
 
     // ========================================================================
     // 1. MUTATION: INSIDE CURRENT ISLAND ONLY
@@ -463,7 +568,7 @@ RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
     // 2. INTRA-ISLAND CROSSOVER: BOTH PARENTS INSIDE CURRENT ISLAND
     // ========================================================================
 
-    } else if (r < intra_island_crossover_rate || number_filled_islands() == 1) {
+    } else if (can_intra && (r < intra_island_crossover_rate || !can_inter)) {
         // if the island is full and if we're under the intra island crossover rate, or
         // if there are no other filled islands, do intra-island crossover
         Log::debug("performing intra-island crossover\n");

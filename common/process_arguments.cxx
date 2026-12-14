@@ -184,6 +184,13 @@ IslandSpeciationStrategy* generate_island_speciation_strategy_from_arguments(
         inter_island_co_rate = 0.0;
         intra_island_co_rate = 0.30;
     }
+    if (island_size == 1) {
+        // Cellular EA: an island of one genome has no second parent inside it, so intra-island
+        // crossover's share goes to inter-island crossover (mutation 0.70, inter 0.30). With a
+        // single island of one genome there is no partner anywhere: mutation only.
+        inter_island_co_rate = (number_islands == 1) ? 0.0 : inter_island_co_rate + intra_island_co_rate;
+        intra_island_co_rate = 0.0;
+    }
 
     bool repeat_extinction = argument_exists(arguments, "--repeat_extinction");
     string transfer_learning_version = "";
@@ -203,6 +210,17 @@ IslandSpeciationStrategy* generate_island_speciation_strategy_from_arguments(
         transfer_learning_version, seed_stirs, tl_epigenetic_weights, possible_node_types,
         is_harada_selection, harada_selection_ratio, is_sweet
     );
+
+    // --seed_islands F: only the first F empty islands start from the seed genome; the others are
+    // filled with offspring of the seeded islands, so evolution starts after F genomes instead of
+    // after one seed per island (useful for many small islands, e.g. a cellular EA).
+    int32_t seed_islands = 0;
+    get_argument(arguments, "--seed_islands", false, seed_islands);
+    if (seed_islands < 0 || seed_islands > number_islands) {
+        Log::fatal("--seed_islands must be in [0, %d] (got %d)\n", number_islands, seed_islands);
+        exit(1);
+    }
+    island_strategy->set_seed_islands(seed_islands);
 
     return island_strategy;
 }

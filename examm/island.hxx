@@ -140,6 +140,13 @@ class Island {
      */
     void copy_random_genome(uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, RNN_Genome** genome);
 
+    /**
+     * Fallback for the copy_two_* helpers when the island holds a single genome (cellular EA): both
+     * parents are copies of it, with a warning, instead of reading past the end of the population.
+     * The island strategy redirects such draws before calling, so this should not normally run.
+     */
+    void copy_single_genome_twice(const char* caller, RNN_Genome** genome1, RNN_Genome** genome2);
+
     void copy_random_genome_harada_selection(uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, RNN_Genome** genome,
         double harada_selection_ratio);
 
