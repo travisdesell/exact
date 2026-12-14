@@ -203,13 +203,41 @@ IslandSpeciationStrategy* generate_island_speciation_strategy_from_arguments(
     vector<string> possible_node_types;
     get_argument_vector(arguments, "--possible_node_types", false, possible_node_types);
 
+    // ---- Mating topology over islands (T2) ----
+    // --topology <spec...>: which islands may be inter-island crossover partners (NicheTopology:
+    // fully_connected, ring, star, mesh x y, torus x y, tree n, random min max, lattice w h r
+    // [wrap|bounded], none, file path). Default fully_connected, EXAMM's original behaviour.
+    // --topology_seed N: seed of the random topology's own generator (default 1).
+    // --topology_fallback intra|mutation|widen: inter drawn but no full neighbour (default intra).
+    // --repopulate_from all|neighbors: extinction repopulation sources (default all).
+    // Rates stay 0.70 / 0.20 / 0.10 for every topology; with none every inter draw falls back.
+    vector<string> topology_spec;
+    if (!get_argument_vector(arguments, "--topology", false, topology_spec) || topology_spec.empty()) {
+        topology_spec = {"fully_connected"};
+    }
+    int32_t topology_seed = 1;
+    get_argument(arguments, "--topology_seed", false, topology_seed);
+    string topology_fallback = "intra";
+    get_argument(arguments, "--topology_fallback", false, topology_fallback);
+    string repopulate_from = "all";
+    get_argument(arguments, "--repopulate_from", false, repopulate_from);
+    if (repopulate_from != "all" && repopulate_from != "neighbors") {
+        Log::fatal("--repopulate_from must be 'all' or 'neighbors' (got '%s')\n", repopulate_from.c_str());
+        exit(1);
+    }
+    // ---- end T2 ----
+
     IslandSpeciationStrategy* island_strategy = new IslandSpeciationStrategy(
         number_islands, island_size, mutation_rate, intra_island_co_rate, inter_island_co_rate, seed_genome,
         island_ranking_method, repopulation_method, extinction_event_generation_number, num_mutations,
         islands_to_exterminate, max_genomes, repeat_extinction, start_filled, transfer_learning,
         transfer_learning_version, seed_stirs, tl_epigenetic_weights, possible_node_types,
-        is_harada_selection, harada_selection_ratio, is_sweet
+        is_harada_selection, harada_selection_ratio, is_sweet, topology_spec, (uint32_t) topology_seed,
+        topology_fallback_from_string(topology_fallback), repopulate_from == "neighbors"
     );
+    string topology_output_directory = "";
+    get_argument(arguments, "--output_directory", false, topology_output_directory);
+    island_strategy->set_log_directory(topology_output_directory);
 
     // --seed_islands F: only the first F empty islands start from the seed genome; the others are
     // filled with offspring of the seeded islands, so evolution starts after F genomes instead of

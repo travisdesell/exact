@@ -162,6 +162,17 @@ class SpeciationStrategy {
      */
     virtual void log_run_summary() const {
     }
+
+    /**
+     * Extra overhead_summary.csv columns of the strategy's end-of-run counters: headers and values,
+     * each starting with a comma (e.g. ",Inter_Drawn,Inter_Done"), or "" for none.
+     */
+    virtual string get_run_summary_headers() const {
+        return "";
+    }
+    virtual string get_run_summary_values() const {
+        return "";
+    }
 };
 
 #endif
