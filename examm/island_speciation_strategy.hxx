@@ -66,6 +66,13 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     int32_t intra_redirected_inter;     // intra-island crossover drawn, done as inter-island
     int32_t intra_redirected_mutation;  // intra-island crossover drawn, no partner anywhere: mutation
 
+    // SWEET (--is_sweet 1): crossovers that selected from the evaluating pool, and crossovers that
+    // fell back to plain random selection because this island had no genome out for evaluation.
+    int32_t sweet_intra;
+    int32_t sweet_inter;
+    int32_t sweet_empty_pool_intra;
+    int32_t sweet_empty_pool_inter;
+
     // bool seed_genome_was_minimal; /**< is true if we passed in a minimal genome (i.e., are not using transfer
     // learning) */
 
@@ -165,12 +172,15 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     /**
      * \return another full island that is not the first island. Need to have at least 2 full islands.
      */
+    const char* selection_name(Island* island) const;
+
     int32_t get_other_full_island(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, int32_t first_island
     );
 
     void add_evaluating_genome(RNN_Genome* genome);
     void remove_evaluating_genome(RNN_Genome* genome);
+    bool uses_evaluating_genomes() const;
 
     /**
      * Inserts a <b>copy</b> of the genome into one of the islands handled by this

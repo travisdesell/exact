@@ -439,12 +439,20 @@ void Island::do_population_check(int32_t line, int32_t initial_size) {
 
 // Add a genome to this island's evaluating pool when it's sent to a worker
 void Island::add_evaluating_genome(RNN_Genome* genome) {
+    auto it = evaluating_genomes.find(genome->get_generation_id());
+    if (it != evaluating_genomes.end()) {
+        delete it->second;
+    }
     evaluating_genomes[genome->get_generation_id()] = genome;
 }
 
-// Remove a genome from this pool when the worker finishes evaluating it
+// Remove a genome from this pool when the worker finishes evaluating it; the island owns the stored copy
 void Island::remove_evaluating_genome(int32_t genome_id) {
-    evaluating_genomes.erase(genome_id);
+    auto it = evaluating_genomes.find(genome_id);
+    if (it != evaluating_genomes.end()) {
+        delete it->second;
+        evaluating_genomes.erase(it);
+    }
 }
 
 // Convert the map to a vector for your SWEET crossover functions

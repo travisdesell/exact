@@ -182,6 +182,7 @@ class EXAMM {
     void save_genome(RNN_Genome* genome, string genome_name);
     void add_evaluating_genome(RNN_Genome* genome);
     void remove_evaluating_genome(RNN_Genome* genome);
+    bool uses_evaluating_genomes() const;
 
     string get_output_directory() const;
 

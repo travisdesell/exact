@@ -71,8 +71,20 @@ class SpeciationStrategy {
         function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
     ) = 0;
 
-    virtual void add_evaluating_genome(RNN_Genome* genome) {}
-    virtual void remove_evaluating_genome(RNN_Genome* genome) {}
+    /**
+     * SWEET's pool of genomes out for evaluation. The strategy owns the genome it is passed (the
+     * drivers pass a copy) and deletes it, whether it stores it or not.
+     */
+    virtual void add_evaluating_genome(RNN_Genome* genome) {
+        delete genome;
+    }
+    virtual void remove_evaluating_genome(RNN_Genome* genome) {
+        delete genome;
+    }
+    /** \return true if this strategy selects from the evaluating pool (SWEET is on). */
+    virtual bool uses_evaluating_genomes() const {
+        return false;
+    }
 
     /**
      * Prints out all the island's populations

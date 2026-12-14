@@ -530,6 +530,10 @@ void EXAMM::remove_evaluating_genome(RNN_Genome* genome) {
     speciation_strategy->remove_evaluating_genome(genome);
 }
 
+bool EXAMM::uses_evaluating_genomes() const {
+    return speciation_strategy->uses_evaluating_genomes();
+}
+
 void EXAMM::save_visualization_json(RNN_Genome* genome, string genome_name) {
     string output_filename =
         output_directory + "/" + genome_name + "_" + to_string(genome->get_generation_id()) + ".json";

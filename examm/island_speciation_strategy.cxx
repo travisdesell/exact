@@ -95,6 +95,10 @@ IslandSpeciationStrategy::IslandSpeciationStrategy(
     seeds_generated = 0;
     intra_redirected_inter = 0;
     intra_redirected_mutation = 0;
+    sweet_intra = 0;
+    sweet_inter = 0;
+    sweet_empty_pool_intra = 0;
+    sweet_empty_pool_inter = 0;
     if (max_island_size == 1) {
         Log::info(
             "Island Strategy: islands of one genome (cellular): no intra-island crossover, mutation %.2f, inter-island "
@@ -142,6 +146,14 @@ void IslandSpeciationStrategy::log_run_summary() const {
         "inter-island crossover, %d to mutation\n",
         intra_redirected_inter, intra_redirected_mutation
     );
+    if (is_sweet) {
+        Log::info(
+            "Island Strategy: SWEET%s selection ran on %d intra-island and %d inter-island crossovers; %d intra and %d "
+            "inter fell back to plain selection (evaluating pool empty)\n",
+            is_harada_selection ? "+Harada" : "", sweet_intra, sweet_inter, sweet_empty_pool_intra,
+            sweet_empty_pool_inter
+        );
+    }
 }
 
 int32_t IslandSpeciationStrategy::get_generated_genomes() const {
@@ -532,6 +544,20 @@ RNN_Genome* IslandSpeciationStrategy::generate_from_other_islands(
     return genome;
 }
 
+// The parent selection a crossover on this island runs, mirroring the branches below. SWEET needs
+// a genome of this island out for evaluation; without one it falls back to plain random selection
+// (not to Harada, even when Harada is on).
+const char* IslandSpeciationStrategy::selection_name(Island* island) const {
+    bool pool = island->evaluating_genomes.size() > 0;
+    if (is_sweet && pool) {
+        return is_harada_selection ? "SWEET+Harada" : "SWEET";
+    }
+    if (!is_sweet && is_harada_selection) {
+        return "Harada";
+    }
+    return is_sweet ? "plain (SWEET on, evaluating pool empty)" : "plain";
+}
+
 RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
     uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, function<void(int32_t, RNN_Genome*)>& mutate,
     function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
@@ -582,12 +608,15 @@ RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
         Log::debug("performing intra-island crossover\n");
         // select two distinct parent genomes in the same island
         RNN_Genome *parent1 = NULL, *parent2 = NULL;
-        
-        Log::info("For Using SWEET and Harada Selection, printing the size %d\n", island->evaluating_genomes.size());
+
+        Log::info(
+            "Island %d: intra-island crossover, %s selection, evaluating pool %d\n", generation_island,
+            selection_name(island), (int32_t) island->evaluating_genomes.size()
+        );
 
         // BOTH SWEET AND HARADA
         if (is_sweet && island->evaluating_genomes.size() > 0 && is_harada_selection) {
-            Log::info("Using SWEET and Harada Selection\n");
+            sweet_intra++;
             island->copy_two_SWEET_Harada_genomes(rng_0_1, generator, &parent1, &parent2, harada_selection_ratio);
             genome = crossover(parent1, parent2);
             double inherited_harada_frequency = (parent1->search_frequency + parent2->search_frequency)/2;
@@ -595,7 +624,7 @@ RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
         } 
         // SWEET ONLY (No Harada)
         else if (is_sweet && island->evaluating_genomes.size() > 0 && !is_harada_selection) {
-            Log::info("Using SWEET Selection\n");
+            sweet_intra++;
             island->copy_two_SWEET_genomes(rng_0_1, generator, &parent1, &parent2);
             genome = crossover(parent1, parent2);
         }
@@ -607,6 +636,9 @@ RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
             double inherited_harada_frequency = (parent1->search_frequency + parent2->search_frequency)/2;
             genome->search_frequency = inherited_harada_frequency;
         } else {
+            if (is_sweet) {
+                sweet_empty_pool_intra++;
+            }
             island->copy_two_random_genomes(rng_0_1, generator, &parent1, &parent2);
             genome = crossover(parent1, parent2);
         }
@@ -623,12 +655,15 @@ RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
         RNN_Genome* parent1 = NULL;
         // get the best genome from the other island
         RNN_Genome* parent2 = NULL;
-        
-        Log::info("For Using SWEET and Harada Selection, printing the size %d\n", island->evaluating_genomes.size());
-        
+
+        Log::info(
+            "Island %d: inter-island crossover, %s selection, evaluating pool %d\n", generation_island,
+            selection_name(island), (int32_t) island->evaluating_genomes.size()
+        );
+
         // BOTH SWEET AND HARADA
         if (is_sweet && island->evaluating_genomes.size() > 0 && is_harada_selection) {
-            Log::info("Using SWEET and Harada Selection\n");
+            sweet_inter++;
             island->copy_random_SWEET_Harada_genome(rng_0_1, generator, &parent1, harada_selection_ratio);
 
             int32_t other_island_index = get_other_full_island(rng_0_1, generator, generation_island);
@@ -645,7 +680,7 @@ RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
         } 
         // SWEET ONLY (No Harada)
         else if (is_sweet && island->evaluating_genomes.size() > 0 && !is_harada_selection) {
-            Log::info("Using SWEET Selection\n");
+            sweet_inter++;
             island->copy_random_SWEET_genome(rng_0_1, generator, &parent1);
 
             int32_t other_island_index = get_other_full_island(rng_0_1, generator, generation_island);
@@ -678,6 +713,9 @@ RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
             double inherited_harada_frequency = (parent1->search_frequency + parent2->search_frequency)/2;
             genome->search_frequency = inherited_harada_frequency;
         } else {
+            if (is_sweet) {
+                sweet_empty_pool_inter++;
+            }
             island->copy_random_genome(rng_0_1, generator, &parent1);
 
             int32_t other_island_index = get_other_full_island(rng_0_1, generator, generation_island);
@@ -707,14 +745,27 @@ RNN_Genome* IslandSpeciationStrategy::generate_for_filled_island(
 
 void IslandSpeciationStrategy::add_evaluating_genome(RNN_Genome* genome) {
     int32_t island_id = genome->get_group_id();
-    islands[island_id]->add_evaluating_genome(genome);
-    Log::info("SWEET DEBUG: Added genome to island %d. Evaluating pool size is now: %lu\n", 
-              island_id, islands[island_id]->evaluating_genomes.size());
+    if (!is_sweet || island_id < 0 || island_id >= (int32_t) islands.size()) {
+        delete genome;
+        return;
+    }
+    islands[island_id]->add_evaluating_genome(genome);  // the island owns it now
+    Log::debug(
+        "SWEET: genome %d out for evaluation, island %d pool size %d\n", genome->get_generation_id(), island_id,
+        (int32_t) islands[island_id]->evaluating_genomes.size()
+    );
 }
 
 void IslandSpeciationStrategy::remove_evaluating_genome(RNN_Genome* genome) {
     int32_t island_id = genome->get_group_id();
-    islands[island_id]->remove_evaluating_genome(genome->get_generation_id());
+    if (island_id >= 0 && island_id < (int32_t) islands.size()) {
+        islands[island_id]->remove_evaluating_genome(genome->get_generation_id());
+    }
+    delete genome;
+}
+
+bool IslandSpeciationStrategy::uses_evaluating_genomes() const {
+    return is_sweet != 0;
 }
 
 void IslandSpeciationStrategy::print(string indent) const {

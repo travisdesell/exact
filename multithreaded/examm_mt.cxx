@@ -56,6 +56,11 @@ void examm_thread(int32_t id) {
         RNN_Genome* genome = examm->generate_genome();
         if (genome != NULL) {
             examm->add_wait_microseconds(genome->get_generation_id(), generate_wait_us);
+            // SWEET: the island's pool holds a copy while this genome is out for evaluation (as the
+            // MPI master does on send). The worker trains and deletes the original, so never store it.
+            if (examm->uses_evaluating_genomes()) {
+                examm->add_evaluating_genome(genome->copy());
+            }
         }
         examm_mutex.unlock();
 
@@ -81,6 +86,10 @@ void examm_thread(int32_t id) {
                                   .count();
         Log::set_id("main");
         examm->add_wait_microseconds(genome->get_generation_id(), insert_wait_us);
+        // SWEET: out of the evaluating pool before it joins the evaluated population (as in MPI)
+        if (examm->uses_evaluating_genomes()) {
+            examm->remove_evaluating_genome(genome->copy());
+        }
         examm->insert_genome(genome);
         examm_mutex.unlock();
 
