@@ -273,6 +273,21 @@ STANDALONE_TIERS = {
         som_staged=[(3, 3), (5, 9)],
         fixed_flags=PURE_EXAMM,
     ),
+    # Extends the quick tier (chosen 14 Dec) with the arms it did not run, at quick's 5 replicates
+    # and into the quick tier's folder, N = 45 in every arm: islands 5x9, MAP-Elites 9 cells of 5,
+    # SOM 1x3 (K = 3, 15 genomes per unit on average) and 5x9 (45 units of 1), both at the raw
+    # distance, and the cellular EA at N = 45 (the user's "cel 45x1"; islands are fully connected,
+    # so it is cel_5x9). Run it with --borrow off, as the quick SOM arms. Not the minimal tier.
+    "quick_extra": dict(
+        reps=5, datasets=["wind"],
+        islands=[(5, 9)],
+        island_variants=[],
+        map_elites=[(3, 3, 5)],
+        som=[((1, 3), "raw"), ((5, 9), "raw")],
+        som_design=[],
+        cellular=[(5, 9)],
+        fixed_flags=PURE_EXAMM,
+    ),
 }
 TIERS.update(STANDALONE_TIERS)
 BASELINES = {"isl_1x45": "ss", "isl_9x5": "islands"}  # configs a run_baselines.sh folder can stand in for
@@ -437,10 +452,21 @@ def reuse_source(run, args):
 
 
 def write_index(runs, out_root):
+    """Write the runs' factors to index.csv, keeping the rows of other batches in the same folder."""
     keys = ["family", "K", "capacity", "N", "grid", "distance", "variant"]
-    with open(os.path.join(out_root, "index.csv"), "w", newline="") as f:
+    header = ["folder", "dataset", "config", "rep", "budget", "max_genomes"] + keys
+    path = os.path.join(out_root, "index.csv")
+    ours = {os.path.basename(r.folder(out_root)) for r in runs}
+    kept = []
+    if os.path.isfile(path):
+        with open(path, newline="") as f:
+            rows = list(csv.reader(f))
+        if rows and rows[0] == header:
+            kept = [row for row in rows[1:] if row and row[0] not in ours]
+    with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["folder", "dataset", "config", "rep", "budget", "max_genomes"] + keys)
+        w.writerow(header)
+        w.writerows(kept)
         for r in runs:
             w.writerow([os.path.basename(r.folder(out_root)), r.dataset, r.config.name, r.rep, r.budget,
                         r.max_genomes] + [r.config.factors.get(k, "") for k in keys])
