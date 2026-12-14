@@ -374,6 +374,7 @@ void EXAMM::write_overhead_summary(double driver_busy_seconds) {
         total_insert_seconds, total_strategy_insert_seconds, total_wait_seconds, total_evaluation_seconds,
         returned_genomes
     );
+    speciation_strategy->log_run_summary();
     if (driver_busy_seconds >= 0) {
         Log::info(
             "MPI master busy %.2f s (%.3f%% of wall) including message handling\n", driver_busy_seconds,

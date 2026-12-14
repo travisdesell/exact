@@ -317,6 +317,7 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     void set_seed_islands(int32_t n);
     int32_t get_intra_redirected_inter() const;
     int32_t get_intra_redirected_mutation() const;
+    void log_run_summary() const override;
 
     void initialize_population(function<void(int32_t, RNN_Genome*)>& mutate);
     void repopulate();

@@ -136,6 +136,14 @@ int32_t IslandSpeciationStrategy::get_intra_redirected_mutation() const {
     return intra_redirected_mutation;
 }
 
+void IslandSpeciationStrategy::log_run_summary() const {
+    Log::info(
+        "Island Strategy: intra-island crossover drawn on an island of fewer than 2 genomes: %d redirected to "
+        "inter-island crossover, %d to mutation\n",
+        intra_redirected_inter, intra_redirected_mutation
+    );
+}
+
 int32_t IslandSpeciationStrategy::get_generated_genomes() const {
     return generated_genomes;
 }

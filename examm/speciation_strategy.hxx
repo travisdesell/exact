@@ -143,6 +143,13 @@ class SpeciationStrategy {
     virtual string get_seed_information() const {
         return "";
     }
+
+    /**
+     * Logs the strategy's end-of-run counters once, when the run finishes. Strategies with no
+     * counters log nothing.
+     */
+    virtual void log_run_summary() const {
+    }
 };
 
 #endif
