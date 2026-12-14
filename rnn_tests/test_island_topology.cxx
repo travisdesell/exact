@@ -174,6 +174,53 @@ static void run_generation(
     delete s;
 }
 
+// T0 redirect under a topology: one-genome islands with an intra-island share (only reachable this
+// way; --island_size 1 sets the intra rate to 0). Generates from island 0 only.
+static void run_redirect(
+    RNN_Genome* seed, const string& label, const vector<int32_t>& full, TopologyFallback fallback,
+    int32_t expected_partner, bool expect_widened
+) {
+    vector<string> types = {"simple"};
+    IslandSpeciationStrategy* s = new IslandSpeciationStrategy(
+        6, 1, 0.7, 0.2, 0.1, seed, "", "", 0, 1, 0, 0, false, false, false, "", 0, false, types, 0, 0.0, 0, {"ring"}, 1,
+        fallback, false
+    );
+    s->initialize_population(no_mutate);
+    fill(s, seed, full);
+
+    int32_t crossovers = 0, wrong_partner = 0;
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover = [&](RNN_Genome* a, RNN_Genome* b) {
+        crossovers++;
+        int32_t other = a->get_group_id() == 0 ? b->get_group_id() : a->get_group_id();
+        if (other != expected_partner) {
+            wrong_partner++;
+        }
+        return a->copy();
+    };
+    minstd_rand0 generator(777);
+    uniform_real_distribution<double> rng_0_1(0.0, 1.0);
+    for (int32_t i = 0; i < 300; i++) {
+        delete s->generate_for_filled_island(rng_0_1, generator, no_mutate, crossover);
+    }
+    vector<int64_t> c = counters(s);
+    int32_t to_inter = s->get_intra_redirected_inter(), to_mutation = s->get_intra_redirected_mutation();
+    Log::info(
+        "%s: redirected to inter %d, to mutation %d; inter drawn %lld done %lld widened %lld fb_mutation %lld\n",
+        label.c_str(), to_inter, to_mutation, (long long) c[0], (long long) c[1], (long long) c[4], (long long) c[3]
+    );
+    check(c[0] == c[1] + c[2] + c[3], label + ": drawn = done + fallbacks");
+    if (expected_partner < 0) {
+        check(to_inter == 0 && to_mutation > 0, label + ": intra draws redirected to mutation (no full neighbour)");
+        check(crossovers == 0 && c[1] == 0 && c[3] == c[0], label + ": no crossover, inter draws fell back to mutation");
+    } else {
+        check(to_inter > 0 && to_mutation == 0, label + ": intra draws redirected to inter-island crossover");
+        check(wrong_partner == 0, label + ": every partner is the expected island");
+        check(crossovers == c[1] + to_inter, label + ": crossovers = inter done + redirected (redirects not in Inter_Done)");
+        check(expect_widened ? c[4] == c[1] : c[4] == 0, label + ": widened count");
+    }
+    delete s;
+}
+
 int main(int argc, char** argv) {
     vector<string> arguments = vector<string>(argv, argv + argc);
     if (!argument_exists(arguments, "--std_message_level")) {
@@ -205,6 +252,10 @@ int main(int argc, char** argv) {
     run_generation(seed, "none, intra", 5, {"none"}, TopologyFallback::INTRA, 300, false);
     run_generation(seed, "none, mutation", 5, {"none"}, TopologyFallback::MUTATION, 300, false);
     run_generation(seed, "none, widen", 5, {"none"}, TopologyFallback::WIDEN, 300, false);
+
+    run_redirect(seed, "redirect, ring, only non-neighbour 3 full", {0, 3}, TopologyFallback::INTRA, -1, false);
+    run_redirect(seed, "redirect, ring, neighbour 1 full", {0, 1, 3}, TopologyFallback::INTRA, 1, false);
+    run_redirect(seed, "redirect, ring + widen, only 3 full", {0, 3}, TopologyFallback::WIDEN, 3, true);
 
     Log::warning("test_island_topology: %d passed, %d failed\n", g_pass, g_fail);
     delete seed;
