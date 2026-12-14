@@ -151,36 +151,36 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     /**
      * \return the number of generated genomes.
      */
-    int32_t get_generated_genomes() const;
+    int32_t get_generated_genomes() const override;
 
     /**
      * \return the number of inserted genomes.
      */
-    int32_t get_evaluated_genomes() const;
+    int32_t get_evaluated_genomes() const override;
 
     /**
      * Gets the fitness of the best genome of all the islands
      * \return the best fitness over all islands
      */
-    double get_best_fitness();
+    double get_best_fitness() override;
 
     /**
      * Gets the fitness of the worst genome of all the islands
      * \return the worst fitness over all islands
      */
-    double get_worst_fitness();
+    double get_worst_fitness() override;
 
     /**
      * Gets the best genome of all the islands
      * \return the best genome of all islands or NULL if no genomes have yet been inserted
      */
-    RNN_Genome* get_best_genome();
+    RNN_Genome* get_best_genome() override;
 
     /**
      * Gets the the worst genome of all the islands
      * \return the worst genome of all islands or NULL if no genomes have yet been inserted
      */
-    RNN_Genome* get_worst_genome();
+    RNN_Genome* get_worst_genome() override;
 
     /**
      *  \return true if all the islands are full
@@ -221,9 +221,9 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     /** Writes topology.csv (niche,neighbor rows) to the output directory; "" writes nothing. */
     void set_log_directory(const string& dir) const;
 
-    void add_evaluating_genome(RNN_Genome* genome);
-    void remove_evaluating_genome(RNN_Genome* genome);
-    bool uses_evaluating_genomes() const;
+    void add_evaluating_genome(RNN_Genome* genome) override;
+    void remove_evaluating_genome(RNN_Genome* genome) override;
+    bool uses_evaluating_genomes() const override;
 
     /**
      * Inserts a <b>copy</b> of the genome into one of the islands handled by this
@@ -236,7 +236,7 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
      * \return a value < 0 if the genome was not inserted, 0 if it was a new best genome
      * for all the islands, or > 0 otherwise.
      */
-    int32_t insert_genome(RNN_Genome* genome);
+    int32_t insert_genome(RNN_Genome* genome) override;
 
     /**
      * find the worst island in the population, the worst island's best genome is the worst among all the islands
@@ -264,7 +264,7 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     RNN_Genome* generate_genome(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
         function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
-    );
+    ) override;
 
     RNN_Genome* generate_for_filled_island(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
@@ -292,58 +292,58 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
      *
      * \param indent is how much to indent what is printed out
      */
-    void print(string indent = "") const;
+    void print(string indent = "") const override;
 
     /**
      * Gets speciation strategy information headers for logs
      */
-    string get_strategy_information_headers() const;
+    string get_strategy_information_headers() const override;
 
     /**
      * Gets speciation strategy information values for logs
      */
-    string get_strategy_information_values() const;
+    string get_strategy_information_values() const override;
 
 
     /**
      *  Gets speciation strategy information headers for neural network size logs.
     */
-    string get_size_information_headers();
+    string get_size_information_headers() override;
 
     /**
      *  Gets speciation strategy information values for neural network size logs.
     */
-    string get_size_information_values();
+    string get_size_information_values() override;
 
     /**
      * Gets speciation strategy information headers for best genome size logs.
     */
-    string get_best_genome_size_information_headers();
+    string get_best_genome_size_information_headers() override;
 
     /**
      * Gets speciation strategy information headers for global best genome size logs.
     */
-    string get_global_best_genome_size_information_headers();
+    string get_global_best_genome_size_information_headers() override;
 
     /**
      * Gets speciation strategy information values for best genome size logs.
     */
-    string get_best_genome_size_information_values();
+    string get_best_genome_size_information_values() override;
 
     /**
      * Gets speciation strategy information values for global best genome size logs.
     */
-    string get_global_best_genome_size_information_values();
+    string get_global_best_genome_size_information_values() override;
 
     /**
      * Get the complete generate genome headers
      */
-    string generate_genome_size_headers();
+    string generate_genome_size_headers() override;
 
     /**
      * Get the complete generate genome values
      */
-    string generate_genome_size_values(RNN_Genome* new_genome, int32_t generated_genomes);
+    string generate_genome_size_values(RNN_Genome* new_genome, int32_t generated_genomes) override;
 
     /**
      * Island repopulation through two random parents from two seperate islands,
@@ -361,8 +361,8 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
      */
     void repopulate_by_copy_island(int32_t best_island, function<void(int32_t, RNN_Genome*)>& mutate);
 
-    RNN_Genome* get_global_best_genome();
-    RNN_Genome* get_seed_genome();
+    RNN_Genome* get_global_best_genome() override;
+    RNN_Genome* get_seed_genome() override;
 
     void set_erased_islands_status();
 
@@ -374,10 +374,10 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     string get_run_summary_headers() const override;
     string get_run_summary_values() const override;
 
-    void initialize_population(function<void(int32_t, RNN_Genome*)>& mutate);
+    void initialize_population(function<void(int32_t, RNN_Genome*)>& mutate) override;
     void repopulate();
 
-    void save_entire_population(string output_path);
+    void save_entire_population(string output_path) override;
 };
 
 #endif
