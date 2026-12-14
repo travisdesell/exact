@@ -90,7 +90,7 @@ SomSpeciationStrategy::SomSpeciationStrategy(
       total_reassign_evictions(0),
       window_reassign_moves(0),
       window_reassign_evictions(0),
-      borrow_capacity(false),
+      borrow_capacity(true),  // G20: on by default (borrowing comparison, 14 Dec 2026)
       total_reclaims(0),
       window_reclaims(0),
       population_log(NULL),

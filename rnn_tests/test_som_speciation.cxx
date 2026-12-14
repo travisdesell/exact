@@ -931,7 +931,8 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
         kept_consistent = kept_consistent && (kept == 1) == (position >= 0);
         if (kept == 1) {
             reasons_valid = reasons_valid &&
-                            (reason == "kept" || reason == "kept_evicted" || reason == "kept_replaced_duplicate");
+                            (reason == "kept" || reason == "kept_evicted" || reason == "kept_reclaimed" ||
+                             reason == "kept_replaced_duplicate");
         } else {
             reasons_valid = reasons_valid && (reason == "rejected_worse" || reason == "rejected_duplicate");
             n_rejected++;
