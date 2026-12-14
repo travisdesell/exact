@@ -95,3 +95,6 @@ target_link_libraries(test_map_elites examm_strategy exact_common exact_time_ser
 
 add_executable(test_niche_topology test_niche_topology.cxx)
 target_link_libraries(test_niche_topology examm_strategy exact_common exact_time_series exact_weights examm_nn ${MYSQL_LIBRARIES} pthread)
+
+add_executable(test_island_topology test_island_topology.cxx)
+target_link_libraries(test_island_topology examm_strategy exact_common exact_time_series exact_weights examm_nn ${MYSQL_LIBRARIES} pthread)

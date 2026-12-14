@@ -386,7 +386,8 @@ void EXAMM::write_overhead_summary(double driver_busy_seconds) {
     }
     ofstream out(output_directory + "/overhead_summary.csv");
     out << "Returned,Wall_S,Generate_S,Operator_S,Strategy_Insert_S,Insert_S,Master_Busy_S,Master_Busy_Fraction,"
-           "Wait_S,Evaluation_S,Master_Per_Evaluation_S,Driver_Busy_S,Driver_Busy_Fraction\n";
+           "Wait_S,Evaluation_S,Master_Per_Evaluation_S,Driver_Busy_S,Driver_Busy_Fraction"
+        << speciation_strategy->get_run_summary_headers() << "\n";
     out << returned_genomes << "," << wall_seconds << "," << total_generate_seconds << "," << total_operator_seconds
         << "," << total_strategy_insert_seconds << "," << total_insert_seconds << "," << master_seconds << ","
         << busy_fraction << "," << total_wait_seconds << "," << total_evaluation_seconds << ","
@@ -396,6 +397,7 @@ void EXAMM::write_overhead_summary(double driver_busy_seconds) {
     } else {
         out << ",";
     }
+    out << speciation_strategy->get_run_summary_values();
     out << "\n";
 }
 
