@@ -374,6 +374,38 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     bool wraparound = !argument_exists(arguments, "--som_no_wraparound");
     strategy->set_parent_selection(mating_radius, partner_rule, wraparound);
 
+    // T3, mating topology: who may supply the partner of an inter-unit crossover.
+    //   --som_mating_topology <spec...>  a NicheTopology spec over the units (fully_connected, ring,
+    //       star, mesh x y, torus x y, tree n, random min max, lattice w h r [wrap|bounded], none,
+    //       file path). Default: lattice <som_width> <som_height> <som_mating_radius> wrap, or bounded
+    //       with --som_no_wraparound, which reproduces pre-T3 runs exactly. The learning
+    //       neighbourhood (--som_sigma) and --som_no_wraparound for it are not affected.
+    //   --topology_seed N  seed of random topologies (default 1); same flag as the island strategy.
+    //   --topology_fallback widen|intra|mutation  no occupied neighbour: widen the pool (default,
+    //       pre-T3), intra-unit crossover (mutation if the unit holds one genome), or mutation.
+    //       Same flag name as the island strategy (T2), whose default is intra; Part B arms set intra.
+    // Matched rates for islands vs SOM: --som_p_intra 0.6667 gives intra 0.20 and inter 0.10 of
+    // children, as islands do, and --som_partner best takes the best genome of the partner unit,
+    // as islands take the best genome of the other island.
+    vector<string> mating_topology;
+    if (get_argument_vector(arguments, "--som_mating_topology", false, mating_topology)) {
+        if (mating_topology.empty()) {
+            Log::fatal("--som_mating_topology needs a topology name, e.g. ring or torus 3 3\n");
+            exit(1);
+        }
+        uint32_t topology_seed = 1;
+        get_argument(arguments, "--topology_seed", false, topology_seed);
+        strategy->set_mating_topology(mating_topology, topology_seed);
+    }
+    string topology_fallback = "widen";
+    get_argument(arguments, "--topology_fallback", false, topology_fallback);
+    SomTopologyFallback fallback = SOM_FALLBACK_WIDEN;
+    if (!SomSpeciationStrategy::parse_topology_fallback(topology_fallback, fallback)) {
+        Log::fatal("--topology_fallback must be 'widen', 'intra' or 'mutation' (got '%s')\n", topology_fallback.c_str());
+        exit(1);
+    }
+    strategy->set_topology_fallback(fallback);
+
     // Membership (G8, D8): re-assign to the current BMU after every insert unless --som_sticky.
     strategy->set_reassign_membership(!argument_exists(arguments, "--som_sticky"));
 

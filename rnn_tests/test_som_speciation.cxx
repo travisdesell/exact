@@ -281,6 +281,294 @@ static void test_lattice_and_mating_pool() {
     check(pool == vector<int32_t>({1, 5}) && used == 2, "radius 2 takes every occupied unit within 2, no further");
 }
 
+// T3: the topology pool on the default lattice equals the pre-T3 radius loop (mating_pool_units),
+// pool and widening, over random occupancy, every target, r = 1..diameter, torus and bounded.
+static void test_topology_pool_matches_radius_loop() {
+    Log::info("\n========== T3: topology pool == pre-T3 mating pool on the default lattice ==========\n");
+    typedef SomSpeciationStrategy S;
+    const int32_t shapes[][2] = {{1, 2}, {2, 1}, {2, 2}, {3, 3}, {4, 4}, {3, 5}, {5, 3}, {4, 2}, {1, 5}, {5, 9}};
+    minstd_rand0 mask_generator(2026);
+    int64_t compared = 0, mismatched = 0, widened_cases = 0, empty_cases = 0;
+    int64_t beyond_diameter = 0, beyond_mismatched = 0;
+    for (const auto& shape : shapes) {
+        int32_t w = shape[0], h = shape[1], k = w * h;
+        for (int32_t wrap = 0; wrap <= 1; wrap++) {
+            int32_t diameter = wrap ? (h / 2 + w / 2) : (h - 1 + w - 1);
+            for (int32_t r = 1; r <= diameter + 2; r++) {
+                vector<string> spec = {"lattice", std::to_string(w), std::to_string(h), std::to_string(r),
+                                       wrap ? "wrap" : "bounded"};
+                NicheTopology topology = NicheTopology::build_or_throw(spec, k);
+                for (int32_t trial = 0; trial < 40; trial++) {
+                    // Occupancy from very sparse to full.
+                    double density = (trial % 8 + 1) / 8.0;
+                    vector<int32_t> sizes(k, 0);
+                    for (int32_t u = 0; u < k; u++) {
+                        sizes[u] = (mask_generator() % 1000) < density * 1000 ? 1 + (int32_t) (mask_generator() % 3) : 0;
+                    }
+                    for (int32_t target = 0; target < k; target++) {
+                        bool widened = false;
+                        vector<int32_t> pool = S::topology_pool_units(topology, target, sizes, true, &widened, NULL);
+                        if (r > diameter) {
+                            // Deliberate change: every occupied other unit, where the loop gave none.
+                            vector<int32_t> all;
+                            for (int32_t u = 0; u < k; u++) {
+                                if (u != target && sizes[u] > 0) {
+                                    all.push_back(u);
+                                }
+                            }
+                            beyond_diameter++;
+                            beyond_mismatched += (pool != all || widened) ? 1 : 0;
+                            continue;
+                        }
+                        int32_t used = 0;
+                        vector<int32_t> old_pool = S::mating_pool_units(target, r, sizes, w, h, wrap == 1, &used);
+                        compared++;
+                        bool same = pool == old_pool && widened == (used > r);
+                        if (!same) {
+                            mismatched++;
+                            if (mismatched <= 3) {
+                                Log::error(
+                                    "mismatch: %dx%d %s r=%d target %d: new %zu units (widened %d), old %zu (used r %d)\n",
+                                    w, h, wrap ? "wrap" : "bounded", r, target, pool.size(), widened ? 1 : 0,
+                                    old_pool.size(), used
+                                );
+                            }
+                        }
+                        widened_cases += widened ? 1 : 0;
+                        empty_cases += pool.empty() ? 1 : 0;
+                    }
+                }
+            }
+        }
+    }
+    Log::info(
+        "compared %ld pools (%ld widened, %ld empty), %ld mismatched; %ld pools with r > diameter\n", (long) compared,
+        (long) widened_cases, (long) empty_cases, (long) mismatched, (long) beyond_diameter
+    );
+    check(compared > 0 && widened_cases > 0 && empty_cases > 0, "precondition: oracle covers widened and empty pools");
+    check(mismatched == 0, "T3: lattice topology pool and widening equal mating_pool_units for r <= diameter");
+    check(beyond_mismatched == 0, "T3: r > diameter gives every other occupied unit, without widening");
+}
+
+// T3: neighbours, widening by hops, hop distances, and the none / torus topologies on 3x3.
+static void test_topology_pool_specs() {
+    Log::info("\n========== T3: mating pools on other topologies ==========\n");
+    typedef SomSpeciationStrategy S;
+    NicheTopology ring = NicheTopology::build_or_throw({"ring"}, 9);
+    NicheTopology none = NicheTopology::build_or_throw({"none"}, 9);
+    NicheTopology full = NicheTopology::build_or_throw({"fully_connected"}, 9);
+    NicheTopology star = NicheTopology::build_or_throw({"star"}, 9);
+    vector<int32_t> sizes(9, 0);
+    bool widened = true;
+    vector<int32_t> hops;
+
+    sizes[1] = 2;
+    sizes[4] = 1;
+    sizes[8] = 1;
+    vector<int32_t> pool = S::topology_pool_units(ring, 0, sizes, true, &widened, &hops);
+    check(pool == vector<int32_t>({1, 8}) && !widened, "ring: pool is the occupied ring neighbours 1 and 8");
+    check(hops.size() == 9 && hops[0] == 0 && hops[1] == 1 && hops[4] == 4 && hops[5] == 4, "ring: hop distances from 0");
+
+    sizes.assign(9, 0);
+    sizes[3] = 1;
+    sizes[7] = 1;
+    pool = S::topology_pool_units(ring, 0, sizes, false, &widened, NULL);
+    check(pool.empty() && !widened, "ring without widening: no occupied neighbour, empty pool");
+    pool = S::topology_pool_units(ring, 0, sizes, true, &widened, NULL);
+    check(pool == vector<int32_t>({7}) && widened, "ring with widening: hop 2 reaches unit 7 before unit 3 (hop 3)");
+
+    pool = S::topology_pool_units(none, 0, sizes, true, &widened, &hops);
+    check(pool.empty() && !widened, "none: no partner even with widening");
+    check(hops[3] == -1 && hops[0] == 0, "none: every other unit is unreachable");
+
+    pool = S::topology_pool_units(full, 0, sizes, false, &widened, NULL);
+    check(pool == vector<int32_t>({3, 7}) && !widened, "fully_connected: every occupied unit");
+
+    // star: a leaf reaches the other leaves in 2 hops through the hub.
+    sizes.assign(9, 0);
+    sizes[5] = 1;
+    pool = S::topology_pool_units(star, 2, sizes, true, &widened, &hops);
+    check(pool == vector<int32_t>({5}) && widened && hops[5] == 2, "star: leaf to leaf widens to 2 hops via the hub");
+
+    // torus 3 3 is lattice 3 3 1 wrap (x rows of y columns vs width first; square here).
+    NicheTopology torus = NicheTopology::build_or_throw({"torus", "3", "3"}, 9);
+    NicheTopology lattice = NicheTopology::build_or_throw({"lattice", "3", "3", "1", "wrap"}, 9);
+    minstd_rand0 mask_generator(7);
+    bool same = true;
+    for (int32_t trial = 0; trial < 200; trial++) {
+        for (int32_t u = 0; u < 9; u++) {
+            sizes[u] = (int32_t) (mask_generator() % 3 == 0);
+        }
+        for (int32_t t = 0; t < 9; t++) {
+            bool wa = false, wb = false;
+            same = same && S::topology_pool_units(torus, t, sizes, true, &wa, NULL) ==
+                               S::topology_pool_units(lattice, t, sizes, true, &wb, NULL) &&
+                   wa == wb;
+        }
+    }
+    check(same, "torus 3 3 gives the same pools as lattice 3 3 1 wrap, widening included");
+
+    check(
+        S::topology_fallback_name(SOM_FALLBACK_WIDEN) == string("widen") &&
+            S::topology_fallback_name(SOM_FALLBACK_INTRA) == string("intra") &&
+            S::topology_fallback_name(SOM_FALLBACK_MUTATION) == string("mutation"),
+        "fallback names"
+    );
+    SomTopologyFallback parsed = SOM_FALLBACK_WIDEN;
+    check(S::parse_topology_fallback("intra", parsed) && parsed == SOM_FALLBACK_INTRA, "parse --topology_fallback intra");
+    check(!S::parse_topology_fallback("widened", parsed), "parse rejects an unknown fallback");
+}
+
+// T3: a run on a topology with a fallback. Same set-up as test_parent_selection (2x2, units not full).
+static void test_topology_fallback_run(
+    RNN_Genome* seed, const vector<string>& spec, SomTopologyFallback fallback, const string& label
+) {
+    Log::info("\n========== T3: topology %s, fallback %s ==========\n", label.c_str(),
+              SomSpeciationStrategy::topology_fallback_name(fallback));
+    vector<string> types = {"simple"};
+    WeightRules* weight_rules = new WeightRules();
+    GenomeProperty* genome_property = new GenomeProperty();
+    genome_property->set_bp_iterations(1);
+
+    const int32_t niche_size = 20;
+    SomSpeciationStrategy* s =
+        new SomSpeciationStrategy(2, 2, niche_size, 0.5, 0.25, 0.25, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
+    s->set_mating_topology(spec);
+    s->set_parent_selection(1, SOM_PARTNER_RANDOM, true);  // must not replace the explicit topology
+    s->set_topology_fallback(fallback);
+    check(s->get_mating_topology().name() == NicheTopology::build_or_throw(spec, 4).name(),
+          label + ": set_parent_selection keeps the explicit topology");
+    EXAMM* examm = new EXAMM(
+        niche_size, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0,
+        0.0, 0, 1, "fixed in test"
+    );
+    examm->set_possible_node_types(types);
+
+    minstd_rand0 generator(321);
+    uniform_real_distribution<double> rng_0_1(0.0, 1.0);
+    function<void(int32_t, RNN_Genome*)> mutate_fn = [examm](int32_t n, RNN_Genome* g) { examm->mutate(n, g); };
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover_fn = [examm](RNN_Genome* x, RNN_Genome* y) {
+        return examm->crossover(x, y);
+    };
+    vector<RNN_Genome*> fill;
+    for (int32_t i = 0; i < 4 * niche_size; i++) {
+        fill.push_back(s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn));
+    }
+    auto count_occupied = [s]() {
+        int32_t n = 0;
+        for (int32_t u = 0; u < s->get_number_units(); u++) {
+            n += s->get_unit_size(u) > 0 ? 1 : 0;
+        }
+        return n;
+    };
+    int32_t inserted = 0;
+    while (inserted < (int32_t) fill.size() && (inserted < 8 || count_occupied() < 2) && inserted < niche_size) {
+        RNN_Genome* g = fill[inserted];
+        vector<double> weights(g->get_number_weights(), inserted % 2 == 0 ? 3.0 : -3.0);
+        g->set_weights(weights);
+        s->insert_genome(g);
+        inserted++;
+    }
+    check(count_occupied() >= 2, label + ": precondition: at least two units are occupied");
+
+    const int32_t children = 100;
+    for (int32_t i = 0; i < children; i++) {
+        delete s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+    }
+    int32_t m = s->get_count_mutation(), ia = s->get_count_intra_crossover(), ie = s->get_count_inter_crossover();
+    int32_t np = s->get_count_no_partner(), wd = s->get_count_pool_widened(), fi = s->get_count_fallback_intra();
+    Log::info(
+        "%s: mutation %d, intra %d (fallback %d), inter %d, no-partner mutations %d, widened pools %d\n",
+        label.c_str(), m, ia, fi, ie, np, wd
+    );
+    check(m + ia + ie == children, label + ": operator counts add up");
+    bool no_edges = spec[0] == "none";
+    if (fallback != SOM_FALLBACK_WIDEN) {
+        check(wd == 0, label + ": count_pool_widened is 0 without the widen fallback");
+    }
+    if (fallback != SOM_FALLBACK_INTRA) {
+        check(fi == 0, label + ": no intra fallbacks without the intra fallback");
+    }
+    if (no_edges) {
+        check(ie == 0, label + ": no inter-unit crossover on the empty topology");
+        check(wd == 0, label + ": nothing to widen into on the empty topology");
+        if (fallback == SOM_FALLBACK_INTRA) {
+            check(fi > 0, label + ": inter draws fall back to intra-unit crossover");
+        } else {
+            check(np > 0, label + ": inter draws fall back to mutation");
+        }
+    } else {
+        check(ie > 0, label + ": inter-unit crossover finds partners");
+    }
+    for (RNN_Genome* g : fill) {
+        delete g;
+    }
+    delete examm;
+}
+
+// T3: --som_mating_radius above the diameter keeps the pre-T3 empty pool for the implicit default
+// (2x2 torus, diameter 2, radius 5); the explicit lattice with the same radius pools every unit.
+static void test_radius_beyond_diameter(RNN_Genome* seed, bool explicit_lattice) {
+    string label = explicit_lattice ? "explicit lattice 2 2 5 wrap" : "implicit default, radius 5";
+    Log::info("\n========== T3: radius above the diameter, %s ==========\n", label.c_str());
+    vector<string> types = {"simple"};
+    WeightRules* weight_rules = new WeightRules();
+    GenomeProperty* genome_property = new GenomeProperty();
+    genome_property->set_bp_iterations(1);
+    const int32_t niche_size = 20;
+    SomSpeciationStrategy* s =
+        new SomSpeciationStrategy(2, 2, niche_size, 0.5, 0.25, 0.25, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
+    s->set_parent_selection(5, SOM_PARTNER_RANDOM, true);
+    if (explicit_lattice) {
+        s->set_mating_topology({"lattice", "2", "2", "5", "wrap"});
+    }
+    EXAMM* examm = new EXAMM(
+        niche_size, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0,
+        0.0, 0, 1, "fixed in test"
+    );
+    examm->set_possible_node_types(types);
+    minstd_rand0 generator(321);
+    uniform_real_distribution<double> rng_0_1(0.0, 1.0);
+    function<void(int32_t, RNN_Genome*)> mutate_fn = [examm](int32_t n, RNN_Genome* g) { examm->mutate(n, g); };
+    function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover_fn = [examm](RNN_Genome* x, RNN_Genome* y) {
+        return examm->crossover(x, y);
+    };
+    vector<RNN_Genome*> fill;
+    for (int32_t i = 0; i < 4 * niche_size; i++) {
+        fill.push_back(s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn));
+    }
+    int32_t occupied = 0;
+    for (int32_t inserted = 0; inserted < niche_size && (inserted < 8 || occupied < 2); inserted++) {
+        RNN_Genome* g = fill[inserted];
+        vector<double> weights(g->get_number_weights(), inserted % 2 == 0 ? 3.0 : -3.0);
+        g->set_weights(weights);
+        s->insert_genome(g);
+        occupied = 0;
+        for (int32_t u = 0; u < s->get_number_units(); u++) {
+            occupied += s->get_unit_size(u) > 0 ? 1 : 0;
+        }
+    }
+    check(occupied >= 2, label + ": precondition: at least two units are occupied");
+    for (int32_t i = 0; i < 100; i++) {
+        delete s->generate_genome(rng_0_1, generator, mutate_fn, crossover_fn);
+    }
+    Log::info(
+        "%s: inter %d, no-partner mutations %d, widened %d\n", label.c_str(), s->get_count_inter_crossover(),
+        s->get_count_no_partner(), s->get_count_pool_widened()
+    );
+    if (explicit_lattice) {
+        check(s->get_count_inter_crossover() > 0 && s->get_count_no_partner() == 0,
+              label + ": every other unit is in the pool");
+    } else {
+        check(s->get_count_inter_crossover() == 0 && s->get_count_no_partner() > 0,
+              label + ": empty pool as before T3, inter draws become no-partner mutations");
+    }
+    for (RNN_Genome* g : fill) {
+        delete g;
+    }
+    delete examm;
+}
+
 // G3, G3b, G3c: breeding from units that are not full, partners from the pool, realised rates.
 static void test_parent_selection(RNN_Genome* seed, SomPartnerRule rule, const string& label) {
     Log::info("\n========== G3/G3c: parent selection, partner = %s ==========\n", label.c_str());
@@ -613,7 +901,7 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
     };
     bool widths_match = true, sequential = true, kept_consistent = true, reasons_valid = true;
     bool migration_consistent = true, partners_consistent = true, parents_consistent = true;
-    bool fill_targets = true, timings_valid = true;
+    bool fill_targets = true, timings_valid = true, hops_consistent = true, fallback_consistent = true;
     int32_t n_fill = 0, n_mutation = 0, n_no_partner = 0, n_intra = 0, n_inter = 0;
     int32_t n_evicted = 0, n_rejected = 0, n_migrated = 0;
     for (size_t r = 1; r < rows.size(); r++) {
@@ -664,6 +952,18 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
         if (op == "fill") {
             fill_targets = fill_targets && target == -1;
         }
+        // T3: hops to the partner (default lattice r = 1: the Manhattan distance), and the fallback.
+        int32_t hops = std::stoi(row[col("Partner_Hops")]);
+        string fallback = row[col("Fallback")];
+        if (op == "inter_crossover") {
+            hops_consistent = hops_consistent && hops >= 1 &&
+                              hops == SomSpeciationStrategy::lattice_manhattan(target, partner, 2, 2, true);
+            fallback_consistent = fallback_consistent && (fallback == "none" || fallback == "widened");
+        } else {
+            hops_consistent = hops_consistent && hops == -1;
+            fallback_consistent = fallback_consistent &&
+                                  (op == "no_partner_mutation" ? fallback == "mutation" : fallback == "none");
+        }
         timings_valid = timings_valid && std::stol(row[col("SOM_Insert_Us")]) >= 0 &&
                         std::stol(row[col("Wall_Ms")]) >= 0;
     }
@@ -696,6 +996,12 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
     check(migration_consistent, "G13: Migrated is 1 exactly when the BMU differs from the target unit");
     check(n_migrated == s->get_total_migrations(), "G13: migrated rows match the migration counter");
     check(timings_valid, "G15: per-insert SOM time and wall time are logged");
+    check(hops_consistent, "T3: Partner_Hops is the lattice distance for inter crossovers, -1 otherwise");
+    check(fallback_consistent, "T3: Fallback is none or widened for inter crossovers, mutation for no-partner rows");
+    {
+        std::ifstream topology_csv(dir + "/som_mating_topology.csv");
+        check(topology_csv.good(), "T3: som_mating_topology.csv written with the logs");
+    }
 
     // ---- map health log ----
     vector<vector<string>> map_rows = read_csv(dir + "/som_map_log.csv");
@@ -1218,6 +1524,15 @@ int main(int argc, char** argv) {
     test_lattice_and_mating_pool();
     test_parent_selection(seed, SOM_PARTNER_RANDOM, "random pool member");
     test_parent_selection(seed, SOM_PARTNER_BEST, "best of a random pool unit");
+    test_topology_pool_matches_radius_loop();
+    test_topology_pool_specs();
+    test_topology_fallback_run(seed, {"none"}, SOM_FALLBACK_INTRA, "none");
+    test_topology_fallback_run(seed, {"none"}, SOM_FALLBACK_MUTATION, "none");
+    test_topology_fallback_run(seed, {"none"}, SOM_FALLBACK_WIDEN, "none");
+    test_topology_fallback_run(seed, {"ring"}, SOM_FALLBACK_INTRA, "ring");
+    test_topology_fallback_run(seed, {"fully_connected"}, SOM_FALLBACK_INTRA, "fully_connected");
+    test_radius_beyond_diameter(seed, false);
+    test_radius_beyond_diameter(seed, true);
     test_population_size(seed);
     test_k1_matches_steady_state(seed, examm);
     string test_output_directory;

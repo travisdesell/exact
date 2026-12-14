@@ -4,9 +4,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
+#include <queue>
 #include <sstream>
 #include <tuple>
 #include <utility>
+using std::istringstream;
 using std::ostringstream;
 using std::to_string;
 
@@ -59,11 +61,15 @@ SomSpeciationStrategy::SomSpeciationStrategy(
       mating_radius(1),
       partner_rule(SOM_PARTNER_RANDOM),
       wraparound(true),
+      mating_topology(NULL),
+      explicit_topology(false),
+      topology_fallback(SOM_FALLBACK_WIDEN),
       count_mutation(0),
       count_intra_crossover(0),
       count_inter_crossover(0),
       count_no_partner(0),
       count_pool_widened(0),
+      count_fallback_intra(0),
       genome_log(NULL),
       map_log(NULL),
       health_interval(100),
@@ -124,6 +130,7 @@ SomSpeciationStrategy::SomSpeciationStrategy(
 }
 
 SomSpeciationStrategy::~SomSpeciationStrategy() {
+    delete mating_topology;
     if (genome_log != NULL) {
         genome_log->close();
         delete genome_log;
@@ -151,11 +158,48 @@ const char* SomSpeciationStrategy::operator_name(SomOperator op) {
     }
 }
 
+const char* SomSpeciationStrategy::fallback_reason_name(SomFallbackReason reason) {
+    switch (reason) {
+        case SOM_REASON_WIDENED:
+            return "widened";
+        case SOM_REASON_INTRA:
+            return "intra";
+        case SOM_REASON_MUTATION:
+            return "mutation";
+        default:
+            return "none";
+    }
+}
+
+const char* SomSpeciationStrategy::topology_fallback_name(SomTopologyFallback fallback) {
+    switch (fallback) {
+        case SOM_FALLBACK_INTRA:
+            return "intra";
+        case SOM_FALLBACK_MUTATION:
+            return "mutation";
+        default:
+            return "widen";
+    }
+}
+
+bool SomSpeciationStrategy::parse_topology_fallback(const string& name, SomTopologyFallback& fallback) {
+    if (name == "widen") {
+        fallback = SOM_FALLBACK_WIDEN;
+    } else if (name == "intra") {
+        fallback = SOM_FALLBACK_INTRA;
+    } else if (name == "mutation") {
+        fallback = SOM_FALLBACK_MUTATION;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 string SomSpeciationStrategy::genome_log_header() {
     return "Evaluated,Generation_ID,Parent_IDs,Operator,Generated_By,Target_Unit,Partner_Unit,BMU,BMU_Row,BMU_Col,"
            "Migrated,Node_Distance,Edge_Distance,Distance,Eval_Ms,BP_Epochs,Fitness,Enabled_Nodes,Enabled_Edges,"
            "Enabled_Rec_Edges,Weights,Unit_Position,Kept,Reason,Removed_Generation_ID,New_Global_Best,Wall_Ms,"
-           "SOM_Insert_Us,Reassign_Moves,Reassign_Evictions,Reassign_Us";
+           "SOM_Insert_Us,Reassign_Moves,Reassign_Evictions,Reassign_Us,Partner_Hops,Fallback";
 }
 
 string SomSpeciationStrategy::map_log_header() {
@@ -171,6 +215,8 @@ void SomSpeciationStrategy::set_log_directory(const string& dir) {
         return;
     }
     mkpath(dir.c_str(), 0777);
+    // T3: the mating graph over the units, "niche,neighbor" per directed edge.
+    get_mating_topology().write_csv(dir + "/som_mating_topology.csv");
     if (genome_log == NULL) {
         genome_log = new ofstream(dir + "/som_genome_log.csv");
         if (!genome_log->is_open()) {
@@ -961,6 +1007,124 @@ vector<int32_t> SomSpeciationStrategy::mating_pool_units(
     return pool;
 }
 
+namespace {
+
+// Hop distance of every niche from `from` along the topology's out-edges (0 for from, -1 unreachable).
+vector<int32_t> topology_hops_from(const NicheTopology& topology, int32_t from) {
+    vector<int32_t> hops((size_t) topology.size(), -1);
+    std::queue<int32_t> frontier;
+    hops[from] = 0;
+    frontier.push(from);
+    while (!frontier.empty()) {
+        int32_t u = frontier.front();
+        frontier.pop();
+        for (int32_t v : topology.neighbors(u)) {
+            if (hops[v] < 0) {
+                hops[v] = hops[u] + 1;
+                frontier.push(v);
+            }
+        }
+    }
+    return hops;
+}
+
+// Grid of a "lattice w h r mode" topology, from its canonical name; false for any other topology.
+bool parse_lattice_name(const string& name, int32_t& width, int32_t& height, int32_t& radius, bool& wrap) {
+    istringstream in(name);
+    string kind, mode;
+    in >> kind;
+    if (kind != "lattice") {
+        return false;
+    }
+    in >> width >> height >> radius >> mode;
+    wrap = mode != "bounded";
+    return !in.fail();
+}
+
+}  // namespace
+
+vector<int32_t> SomSpeciationStrategy::topology_pool_units(
+    const NicheTopology& topology, int32_t target, const vector<int32_t>& unit_sizes, bool widen, bool* widened,
+    vector<int32_t>* hops_from_target
+) {
+    int32_t k = topology.size();
+    if (widened != NULL) {
+        *widened = false;
+    }
+    vector<int32_t> hops = topology_hops_from(topology, target);
+    if (hops_from_target != NULL) {
+        *hops_from_target = hops;
+    }
+    auto occupied = [&unit_sizes](int32_t u) { return u < (int32_t) unit_sizes.size() && unit_sizes[u] > 0; };
+
+    vector<int32_t> pool;
+    for (int32_t u : topology.neighbors(target)) {
+        if (occupied(u)) {
+            pool.push_back(u);
+        }
+    }
+    if (!pool.empty() || !widen) {
+        return pool;
+    }
+
+    // Widen: the distance that orders the steps. A lattice steps its radius on the unit grid
+    // (r+1, r+2, ..., as mating_pool_units), any other topology its own hops (2, 3, ...).
+    vector<int32_t> step = hops;
+    int32_t width = 0, height = 0, radius = 0;
+    bool wrap = true;
+    if (parse_lattice_name(topology.name(), width, height, radius, wrap) && width * height == k) {
+        for (int32_t u = 0; u < k; u++) {
+            step[u] = lattice_manhattan(target, u, width, height, wrap);
+        }
+    }
+    // The smallest step holding an occupied unit; every occupied neighbour is already excluded.
+    int32_t reach = -1;
+    for (int32_t u = 0; u < k; u++) {
+        if (u != target && occupied(u) && step[u] >= 1 && (reach < 0 || step[u] < reach)) {
+            reach = step[u];
+        }
+    }
+    if (reach < 0) {
+        return pool;  // no occupied unit reachable
+    }
+    for (int32_t u = 0; u < k; u++) {
+        if (u != target && occupied(u) && step[u] >= 1 && step[u] <= reach) {
+            pool.push_back(u);
+        }
+    }
+    if (widened != NULL) {
+        *widened = true;
+    }
+    return pool;
+}
+
+int32_t SomSpeciationStrategy::lattice_diameter() const {
+    return wraparound ? (grid_height / 2 + grid_width / 2) : (grid_height - 1 + grid_width - 1);
+}
+
+bool SomSpeciationStrategy::legacy_empty_pool() const {
+    // The pre-T3 loop ran r = radius .. max(diameter, 1), so it never ran for a larger radius.
+    return mating_radius > std::max(lattice_diameter(), 1);
+}
+
+void SomSpeciationStrategy::build_default_topology() {
+    // lattice is width first, as units are (row = index / width).
+    vector<string> spec = {
+        "lattice", to_string(grid_width), to_string(grid_height), to_string(mating_radius),
+        wraparound ? "wrap" : "bounded"
+    };
+    delete mating_topology;
+    mating_topology = new NicheTopology(NicheTopology::build(spec, number_units));
+    if (number_units > 1 && legacy_empty_pool()) {
+        Log::warning(
+            "SOM mating radius %d exceeds the lattice diameter %d: the mating pool is always empty, so every "
+            "inter-unit draw takes the fallback (as before T3). --som_mating_topology lattice %d %d %d %s "
+            "would pool every other unit instead.\n",
+            mating_radius, lattice_diameter(), grid_width, grid_height, mating_radius, wraparound ? "wrap" : "bounded"
+        );
+    }
+}
+
 void SomSpeciationStrategy::set_parent_selection(int32_t radius, SomPartnerRule rule, bool wrap) {
     if (radius < 1) {
         Log::fatal("SOM mating radius must be >= 1 (got %d)\n", radius);
@@ -969,11 +1133,43 @@ void SomSpeciationStrategy::set_parent_selection(int32_t radius, SomPartnerRule 
     mating_radius = radius;
     partner_rule = rule;
     wraparound = wrap;
+    if (!explicit_topology) {
+        build_default_topology();
+    }
     Log::info(
-        "SOM parent selection: mating radius %d, partner %s, lattice %s\n", mating_radius,
+        "SOM parent selection: mating radius %d, partner %s, lattice %s, mating topology %s\n", mating_radius,
         partner_rule == SOM_PARTNER_BEST ? "best of a random pool unit" : "random pool member",
-        wraparound ? "torus" : "bounded grid"
+        wraparound ? "torus" : "bounded grid", get_mating_topology().name().c_str()
     );
+}
+
+void SomSpeciationStrategy::set_mating_topology(const vector<string>& spec, uint32_t seed) {
+    NicheTopology* topology = new NicheTopology(NicheTopology::build(spec, number_units, seed));
+    delete mating_topology;
+    mating_topology = topology;
+    explicit_topology = true;
+    Log::info(
+        "SOM mating topology: %s (%d units, %ld directed edges%s)\n", mating_topology->name().c_str(), number_units,
+        (long) mating_topology->edge_count(), mating_topology->name().compare(0, 6, "random") == 0
+            ? (", seed " + to_string(seed)).c_str()
+            : ""
+    );
+}
+
+const NicheTopology& SomSpeciationStrategy::get_mating_topology() {
+    if (mating_topology == NULL) {
+        build_default_topology();
+    }
+    return *mating_topology;
+}
+
+void SomSpeciationStrategy::set_topology_fallback(SomTopologyFallback fallback) {
+    topology_fallback = fallback;
+    Log::info("SOM topology fallback: %s\n", topology_fallback_name(fallback));
+}
+
+SomTopologyFallback SomSpeciationStrategy::get_topology_fallback() const {
+    return topology_fallback;
 }
 
 vector<int32_t> SomSpeciationStrategy::unit_sizes() const {
@@ -1002,6 +1198,10 @@ int32_t SomSpeciationStrategy::get_count_no_partner() const {
 
 int32_t SomSpeciationStrategy::get_count_pool_widened() const {
     return count_pool_widened;
+}
+
+int32_t SomSpeciationStrategy::get_count_fallback_intra() const {
+    return count_fallback_intra;
 }
 
 void SomSpeciationStrategy::initialize_population(function<void(int32_t, RNN_Genome*)>& /*mutate*/) {
@@ -1356,7 +1556,7 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
     evaluated_genomes++;
 
     // How the genome was bred. Its group id still holds the unit it was bred for.
-    SomGenerationRecord record = {SOM_OP_UNKNOWN, genome->get_group_id(), -1};
+    SomGenerationRecord record = {SOM_OP_UNKNOWN, genome->get_group_id(), -1, -1, SOM_REASON_NONE};
     auto found = pending.find(genome->get_generation_id());
     if (found != pending.end()) {
         record = found->second;
@@ -1515,7 +1715,7 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
                       << removed_id << "," << (new_global_best ? 1 : 0) << ","
                       << (long) (1000.0 * seconds_since(start_time)) << "," << (long) (1e6 * insert_seconds)
                       << "," << reassign_moves << "," << reassign_evictions << "," << (long) (1e6 * reassign_seconds)
-                      << "\n";
+                      << "," << record.partner_hops << "," << fallback_reason_name(record.fallback) << "\n";
         genome_log->flush();
     }
 
@@ -1535,24 +1735,35 @@ int32_t SomSpeciationStrategy::insert_genome(RNN_Genome* genome) {
 }
 
 RNN_Genome* SomSpeciationStrategy::copy_partner(
-    int32_t target_unit, uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator
+    int32_t target_unit, uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, int32_t& partner_unit,
+    int32_t& partner_hops, bool& widened
 ) {
-    // G2: the partner comes from the lattice neighbourhood, widened until a unit is occupied.
-    int32_t used_radius = -1;
+    // G2, T3: the partner comes from the occupied neighbours of the target in the mating
+    // topology; under the widen fallback the pool grows until a unit is occupied.
+    partner_unit = -1;
+    partner_hops = -1;
+    widened = false;
+    vector<int32_t> hops;
     som_clock::time_point started = som_clock::now();
-    vector<int32_t> pool =
-        mating_pool_units(target_unit, mating_radius, unit_sizes(), grid_width, grid_height, wraparound, &used_radius);
+    vector<int32_t> pool;
+    if (explicit_topology || !legacy_empty_pool()) {
+        pool = topology_pool_units(
+            get_mating_topology(), target_unit, unit_sizes(), topology_fallback == SOM_FALLBACK_WIDEN, &widened, &hops
+        );
+    }
     som_select_seconds += seconds_since(started);
     if (pool.empty()) {
         return NULL;
     }
-    if (used_radius > mating_radius) {
+    if (widened) {
         count_pool_widened++;
     }
 
     if (partner_rule == SOM_PARTNER_BEST) {
         // Island rule (ablation): best genome of a random unit in the pool.
         int32_t unit = pool[std::min((int32_t) (rng_0_1(generator) * pool.size()), (int32_t) pool.size() - 1)];
+        partner_unit = unit;
+        partner_hops = hops[unit];
         return niches[unit]->get_best_genome()->copy();
     }
 
@@ -1565,6 +1776,8 @@ RNN_Genome* SomSpeciationStrategy::copy_partner(
     for (int32_t unit : pool) {
         int32_t size = niches[unit]->size();
         if (pick < size) {
+            partner_unit = unit;
+            partner_hops = hops[unit];
             return niches[unit]->get_genomes()[pick]->copy();
         }
         pick -= size;
@@ -1643,31 +1856,48 @@ RNN_Genome* SomSpeciationStrategy::generate_for_unit(
     enum { OP_MUTATION, OP_INTRA, OP_INTER } op;
     Island* niche = niches[target_unit];
     RNN_Genome* genome = NULL;
-    bool no_partner = false;
+    bool no_partner = false;    // crossover drawn, no partner -> mutation
+    bool fallback_intra = false;  // inter drawn, no partner -> intra crossover (intra fallback)
     double r = rng_0_1(generator);
 
     RNN_Genome* partner = NULL;
+    int32_t partner_unit = -1, partner_hops = -1;
+    bool widened = false;
     if (r < mutation_rate) {
         op = OP_MUTATION;
     } else if (r < intra_niche_crossover_rate && niche->size() >= 2) {
         op = OP_INTRA;
     } else {
         // Inter crossover, or intra drawn with only one genome at home (as in the toy).
-        partner = copy_partner(target_unit, rng_0_1, generator);
+        partner = copy_partner(target_unit, rng_0_1, generator, partner_unit, partner_hops, widened);
         if (partner != NULL) {
             op = OP_INTER;
+        } else if (topology_fallback == SOM_FALLBACK_INTRA && niche->size() >= 2) {
+            op = OP_INTRA;
+            fallback_intra = true;
         } else {
+            // widen found no occupied unit anywhere, the mutation fallback, or intra with one genome.
             op = OP_MUTATION;
             no_partner = true;
         }
     }
 
     record.target_unit = target_unit;
-    record.partner_unit = partner != NULL ? partner->get_group_id() : -1;
+    record.partner_unit = partner_unit;
+    record.partner_hops = partner_hops;
     if (op == OP_MUTATION) {
         record.op = no_partner ? SOM_OP_NO_PARTNER : SOM_OP_MUTATION;
     } else {
         record.op = op == OP_INTRA ? SOM_OP_INTRA : SOM_OP_INTER;
+    }
+    if (widened) {
+        record.fallback = SOM_REASON_WIDENED;
+    } else if (fallback_intra) {
+        record.fallback = SOM_REASON_INTRA;
+    } else if (no_partner) {
+        record.fallback = SOM_REASON_MUTATION;
+    } else {
+        record.fallback = SOM_REASON_NONE;
     }
 
     if (op == OP_MUTATION) {
@@ -1675,14 +1905,14 @@ RNN_Genome* SomSpeciationStrategy::generate_for_unit(
         niche->copy_random_genome(rng_0_1, generator, &genome);
         mutate(num_mutations, genome);
     } else if (op == OP_INTRA) {
-        Log::debug("SOM niche %d: intra-niche crossover\n", target_unit);
+        Log::debug("SOM niche %d: intra-niche crossover%s\n", target_unit, fallback_intra ? " (no crossover partner)" : "");
         RNN_Genome *parent1 = NULL, *parent2 = NULL;
         niche->copy_two_random_genomes(rng_0_1, generator, &parent1, &parent2);
         genome = crossover(parent1, parent2);
         delete parent1;
         delete parent2;
     } else {
-        Log::debug("SOM niche %d: inter-niche crossover with unit %d\n", target_unit, partner->get_group_id());
+        Log::debug("SOM niche %d: inter-niche crossover with unit %d\n", target_unit, partner_unit);
         RNN_Genome* parent1 = NULL;
         niche->copy_random_genome(rng_0_1, generator, &parent1);
         RNN_Genome* parent2 = partner;
@@ -1711,6 +1941,9 @@ RNN_Genome* SomSpeciationStrategy::generate_for_unit(
             }
         } else if (op == OP_INTRA) {
             count_intra_crossover++;
+            if (fallback_intra) {
+                count_fallback_intra++;
+            }
         } else {
             count_inter_crossover++;
         }
@@ -1727,7 +1960,7 @@ RNN_Genome* SomSpeciationStrategy::generate_genome(
     int32_t target_unit = is_filling() ? -1 : next_occupied_unit();
     som_select_seconds += seconds_since(select_started);
 
-    SomGenerationRecord record = {SOM_OP_FILL, -1, -1};
+    SomGenerationRecord record = {SOM_OP_FILL, -1, -1, -1, SOM_REASON_NONE};
     if (target_unit < 0) {
         new_genome = generate_for_filling(rng_0_1, generator, mutate);
     } else {
@@ -1764,6 +1997,16 @@ void SomSpeciationStrategy::print(string indent) const {
     }
 }
 
+void SomSpeciationStrategy::log_run_summary() const {
+    Log::info(
+        "SOM Strategy: mating topology %s, fallback %s; mutations %d, intra crossovers %d (%d intra fallbacks), inter "
+        "crossovers %d, no-partner mutations %d, widened pools %d\n",
+        mating_topology != NULL ? mating_topology->name().c_str() : "(default lattice, not built)",
+        topology_fallback_name(topology_fallback), count_mutation, count_intra_crossover, count_fallback_intra,
+        count_inter_crossover, count_no_partner, count_pool_widened
+    );
+}
+
 string SomSpeciationStrategy::get_strategy_information_headers() const {
     string header;
     for (int32_t i = 0; i < number_units; i++) {
@@ -1777,7 +2020,7 @@ string SomSpeciationStrategy::get_strategy_information_headers() const {
         header.append(to_string(i));
         header.append("_size");
     }
-    header.append(",Mutations,Intra_Crossovers,Inter_Crossovers,No_Partner_Mutations,Pool_Widenings");
+    header.append(",Mutations,Intra_Crossovers,Inter_Crossovers,No_Partner_Mutations,Pool_Widenings,Fallback_Intra");
     return header;
 }
 
@@ -1794,7 +2037,7 @@ string SomSpeciationStrategy::get_strategy_information_values() const {
     // Cumulative counts of the operators actually used (G3c).
     value.append("," + to_string(count_mutation) + "," + to_string(count_intra_crossover) + "," +
                  to_string(count_inter_crossover) + "," + to_string(count_no_partner) + "," +
-                 to_string(count_pool_widened));
+                 to_string(count_pool_widened) + "," + to_string(count_fallback_intra));
     return value;
 }
 
