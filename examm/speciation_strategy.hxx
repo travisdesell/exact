@@ -135,6 +135,14 @@ class SpeciationStrategy {
     virtual void initialize_population(function<void(int32_t, RNN_Genome*)>& mutate) = 0;
     virtual RNN_Genome* get_seed_genome() = 0;
     virtual void save_entire_population(string output_path) = 0;
+
+    /**
+     * Seeds of the strategy's own random streams, as seeds.csv rows "stream,seed,source\n".
+     * Strategies that draw only from EXAMM's generator have none.
+     */
+    virtual string get_seed_information() const {
+        return "";
+    }
 };
 
 #endif

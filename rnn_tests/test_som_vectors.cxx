@@ -392,7 +392,7 @@ static EXAMM* make_examm(RNN_Genome* seed_genome, WeightRules* weight_rules, Gen
         /*genome_size_log*/ 0,
         /*is_harada_selection*/ 0,
         /*harada_selection_ratio*/ 0.0,
-        /*is_sweet*/ 0
+        /*is_sweet*/ 0, 1, "fixed in test"
     );
     examm->set_possible_node_types(possible_node_types);
     return examm;

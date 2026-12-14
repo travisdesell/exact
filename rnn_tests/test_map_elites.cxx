@@ -271,7 +271,7 @@ int main(int argc, char** argv) {
     MapElitesSpeciationStrategy* strategy = new MapElitesSpeciationStrategy(test_dimensions(), 1, 9, 0.7, 1, seed, types);
     EXAMM* examm = new EXAMM(
         /*island_size*/ 3, /*number_islands*/ 3, /*max_genomes*/ 100, /*max_wallclock*/ 0, strategy, weight_rules,
-        genome_property, /*output_directory*/ "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0
+        genome_property, /*output_directory*/ "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0, 1, "fixed in test"
     );
     examm->set_possible_node_types(types);
 

@@ -111,6 +111,11 @@ class EXAMM {
     // This is for Selection WhilE Evaluating (SWEET)
     int32_t is_sweet;
 
+    uint32_t seed;       // seed of EXAMM's evolution stream (generator)
+    string seed_source;  // "--seed" or "clock"
+
+    /** Writes seeds.csv (this run's seeds and where each came from) to the output directory. */
+    void write_seeds_file();
 
    public:
     EXAMM(
@@ -118,7 +123,7 @@ class EXAMM {
         SpeciationStrategy* _speciation_strategy, WeightRules* _weight_rules, GenomeProperty* _genome_property, 
         string _output_directory, string _save_genome_option, bool _generate_op_log, bool _generate_visualization_json,
         int32_t _growth_phase_genomes, int32_t _reduction_phase_genomes, int32_t _genome_size_log, int32_t _is_harada_selection, 
-        double _harada_selection_ratio, int32_t _is_sweet
+        double _harada_selection_ratio, int32_t _is_sweet, uint32_t _seed, string _seed_source
     );
 
     ~EXAMM();

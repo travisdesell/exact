@@ -4,6 +4,7 @@ using std::string;
 #include <vector>
 using std::vector;
 
+#include "common/seed.hxx"
 #include "process_arguments.hxx"
 #include "rnn/generate_nn.hxx"
 
@@ -56,6 +57,15 @@ EXAMM* generate_examm_from_arguments(
     int32_t is_sweet = 0;
     get_argument(arguments, "--is_sweet", false, is_sweet);
 
+    // Seed of EXAMM's evolution stream: --seed if given, else the clock. Either way EXAMM prints
+    // it and writes it to seeds.csv, so --seed <that value> repeats the stream.
+    uint32_t examm_seed = 0;
+    string examm_seed_source = "--seed";
+    if (!get_argument(arguments, "--seed", false, examm_seed)) {
+        examm_seed = clock_seed(1);
+        examm_seed_source = "clock";
+    }
+
     if (max_genomes > 0) {
         Log::info(
             "Setting up examm with %d islands, island size %d, and max_genome %d\n", number_islands, island_size,
@@ -99,7 +109,7 @@ EXAMM* generate_examm_from_arguments(
     EXAMM* examm = new EXAMM(
         island_size, number_islands, max_genomes, max_wallclock_seconds, speciation_strategy, weight_rules, genome_property, output_directory,
         save_genome_option, generate_op_log, generate_visualization_json, growth_phase_genomes, reduction_phase_genomes,
-        genome_size_log, is_harada_selection, harada_selection_ratio, is_sweet
+        genome_size_log, is_harada_selection, harada_selection_ratio, is_sweet, examm_seed, examm_seed_source
     );
     if (possible_node_types.size() > 0) {
         examm->set_possible_node_types(possible_node_types);
@@ -325,9 +335,15 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     // Prototype init: seed encoding + U(-noise, noise) from a SOM-only stream (G6, D13).
     double init_noise = 0.1;
     get_argument(arguments, "--som_init_noise", false, init_noise);
-    int32_t som_seed = 7;
-    get_argument(arguments, "--som_seed", false, som_seed);
-    strategy->set_prototype_initialization(init_noise, (uint32_t) som_seed);
+    // Seed of the SOM-only stream: --som_seed if given, else the clock (a different salt from
+    // EXAMM's, so the two streams are unrelated). Logged and written to seeds.csv.
+    uint32_t som_seed = 0;
+    string som_seed_source = "--som_seed";
+    if (!get_argument(arguments, "--som_seed", false, som_seed)) {
+        som_seed = clock_seed(2);
+        som_seed_source = "clock";
+    }
+    strategy->set_prototype_initialization(init_noise, som_seed, som_seed_source);
 
     // Parent selection (G2, G3, D2): mating radius r, partner rule, torus or bounded grid.
     int32_t mating_radius = 1;

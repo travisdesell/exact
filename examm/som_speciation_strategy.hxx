@@ -110,6 +110,7 @@ class SomSpeciationStrategy : public SpeciationStrategy {
 
     double prototype_noise;   // half-width of the uniform noise added to the seed encoding
     uint32_t som_seed;        // seed of the SOM-only random stream
+    string som_seed_source;   // "--som_seed", "clock", or "built-in default" if never set
     minstd_rand0 som_generator;
     bool population_initialized;
 
@@ -236,9 +237,13 @@ class SomSpeciationStrategy : public SpeciationStrategy {
     /**
      * Prototype initialisation: seed encoding plus U(-noise, noise) per entry, drawn from
      * a SOM-only stream seeded with seed. Must be called before initialize_population()
-     * (EXAMM's constructor calls it). Defaults: noise 0.1, seed 7.
+     * (EXAMM's constructor calls it). source records where the seed came from ("--som_seed" or
+     * "clock") for the log and seeds.csv. Defaults: noise 0.1, seed 7 ("built-in default");
+     * process_arguments.cxx passes a clock seed when --som_seed is absent.
      */
-    void set_prototype_initialization(double noise, uint32_t seed);
+    void set_prototype_initialization(double noise, uint32_t seed, string source = "set in code");
+
+    string get_seed_information() const override;
 
     /**
      * Parent selection (G2, G3, D2). radius >= 1 is the starting mating radius r; rule picks

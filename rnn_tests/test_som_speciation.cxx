@@ -160,7 +160,7 @@ static void test_fill_and_round_robin(RNN_Genome* seed) {
     // 3x3 units, niche size 2: the fill phase is 18 genomes.
     SomSpeciationStrategy* s = new SomSpeciationStrategy(3, 3, 2, 0.7, 0.2, 0.1, seed, 1, 0.1, 1.0, 0.0, 0.0, 50, types);
     EXAMM* examm = new EXAMM(
-        2, 9, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0
+        2, 9, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0, 1, "fixed in test"
     );
     examm->set_possible_node_types(types);
 
@@ -296,7 +296,7 @@ static void test_parent_selection(RNN_Genome* seed, SomPartnerRule rule, const s
     s->set_parent_selection(1, rule, true);
     EXAMM* examm = new EXAMM(
         niche_size, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0,
-        0.0, 0
+        0.0, 0, 1, "fixed in test"
     );
     examm->set_possible_node_types(types);
 
@@ -555,7 +555,7 @@ static void test_logging(RNN_Genome* seed, const string& output_directory) {
     }
     EXAMM* examm = new EXAMM(
         capacity, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0,
-        0.0, 0
+        0.0, 0, 1, "fixed in test"
     );
     examm->set_possible_node_types(types);
 
@@ -792,7 +792,7 @@ static int32_t run_viz_inserts(RNN_Genome* seed, int32_t viz_interval, const str
     s->set_log_directory(dir);
     bool dashboard = !s->get_viz_directory().empty();
     EXAMM* examm = new EXAMM(
-        3, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0
+        3, 4, 1000, 0, s, weight_rules, genome_property, "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0, 1, "fixed in test"
     );
     examm->set_possible_node_types(types);
     minstd_rand0 generator(17);
@@ -992,7 +992,7 @@ int main(int argc, char** argv) {
 
     EXAMM* examm = new EXAMM(
         /*island_size*/ 3, /*number_islands*/ 9, /*max_genomes*/ 100, /*max_wallclock*/ 0, strategy, weight_rules,
-        genome_property, /*output_directory*/ "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0
+        genome_property, /*output_directory*/ "", "all_best_genomes", false, false, 0, 0, 0, 0, 0.0, 0, 1, "fixed in test"
     );
     examm->set_possible_node_types(possible_node_types);
 

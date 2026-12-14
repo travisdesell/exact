@@ -51,6 +51,7 @@ SomSpeciationStrategy::SomSpeciationStrategy(
       radius_decay(_radius_decay),
       prototype_noise(0.1),
       som_seed(7),
+      som_seed_source("built-in default"),
       som_generator(7),
       population_initialized(false),
       mating_radius(1),
@@ -898,9 +899,9 @@ void SomSpeciationStrategy::initialize_population(function<void(int32_t, RNN_Gen
 
     Log::info(
         "SOM population initialized: %d niches, node_vector_size=%zu edge_vector_size=%zu, prototypes = seed "
-        "+ U(-%f, %f), som_seed=%u\n",
+        "+ U(-%f, %f), som_seed=%u (%s)\n",
         number_units, vector_space.get_node_vector_size(), vector_space.get_edge_vector_size(), prototype_noise,
-        prototype_noise, som_seed
+        prototype_noise, som_seed, som_seed_source.c_str()
     );
 }
 
@@ -959,7 +960,11 @@ int32_t SomSpeciationStrategy::get_unit_capacity(int32_t unit) const {
     return unit_capacity[unit];
 }
 
-void SomSpeciationStrategy::set_prototype_initialization(double noise, uint32_t seed) {
+string SomSpeciationStrategy::get_seed_information() const {
+    return "som," + std::to_string(som_seed) + "," + som_seed_source + "\n";
+}
+
+void SomSpeciationStrategy::set_prototype_initialization(double noise, uint32_t seed, string source) {
     if (population_initialized) {
         Log::warning("SOM prototype initialisation set after the population was initialised; ignored\n");
         return;
@@ -970,6 +975,7 @@ void SomSpeciationStrategy::set_prototype_initialization(double noise, uint32_t 
     }
     prototype_noise = noise;
     som_seed = seed;
+    som_seed_source = source;
 }
 
 const vector<SomUnit>& SomSpeciationStrategy::get_units() const {

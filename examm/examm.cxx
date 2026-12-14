@@ -58,7 +58,8 @@ EXAMM::~EXAMM() {
 EXAMM::EXAMM(
     int32_t _island_size, int32_t _number_islands, int32_t _max_genomes, int32_t _max_wallclock_seconds, SpeciationStrategy* _speciation_strategy,
     WeightRules* _weight_rules, GenomeProperty* _genome_property, string _output_directory, string _save_genome_option, bool _generate_op_log, bool _generate_visualization_json,
-    int32_t _growth_phase_genomes, int32_t _reduction_phase_genomes, int32_t _genome_size_log, int32_t _is_harada_selection, double _harada_selection_ratio, int32_t _is_sweet
+    int32_t _growth_phase_genomes, int32_t _reduction_phase_genomes, int32_t _genome_size_log, int32_t _is_harada_selection, double _harada_selection_ratio, int32_t _is_sweet,
+    uint32_t _seed, string _seed_source
 )
     : island_size(_island_size),
       number_islands(_number_islands),
@@ -73,7 +74,9 @@ EXAMM::EXAMM(
       generate_visualization_json(_generate_visualization_json),
       growth_phase_genomes(_growth_phase_genomes),
       reduction_phase_genomes(_reduction_phase_genomes),
-      genome_size_log(_genome_size_log)
+      genome_size_log(_genome_size_log),
+      seed(_seed),
+      seed_source(_seed_source)
 {
     total_bp_epochs = 0;
     returned_genomes = 0;
@@ -86,8 +89,10 @@ EXAMM::EXAMM(
     edge_innovation_count = 0;
     node_innovation_count = 0;
 
-    int32_t seed = std::chrono::system_clock::now().time_since_epoch().count();
+    // The seed comes from --seed or, without it, from the clock (process_arguments.cxx); it is
+    // printed and written to seeds.csv so a run's evolution stream can be repeated.
     generator = minstd_rand0(seed);
+    Log::info("EXAMM seed: %u (%s)\n", seed, seed_source.c_str());
     rng_0_1 = uniform_real_distribution<double>(0.0, 1.0);
     rng_crossover_weight = uniform_real_distribution<double>(-0.5, 1.5);
 
@@ -104,6 +109,7 @@ EXAMM::EXAMM(
 
     speciation_strategy->initialize_population(mutate_function);
     generate_log();
+    write_seeds_file();
     generate_size_count();
     startClock = std::chrono::system_clock::now();
 
@@ -117,6 +123,21 @@ void EXAMM::print() {
     if (Log::at_level(Log::TRACE)) {
         speciation_strategy->print();
     }
+}
+
+void EXAMM::write_seeds_file() {
+    if (output_directory == "") {
+        return;
+    }
+    mkpath(output_directory.c_str(), 0777);
+    ofstream seeds_file(output_directory + "/seeds.csv");
+    if (!seeds_file.is_open()) {
+        Log::error("could not open %s/seeds.csv\n", output_directory.c_str());
+        return;
+    }
+    seeds_file << "Stream,Seed,Source" << endl;
+    seeds_file << "examm," << seed << "," << seed_source << endl;
+    seeds_file << speciation_strategy->get_seed_information();
 }
 
 void EXAMM::generate_log() {
