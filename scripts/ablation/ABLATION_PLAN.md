@@ -251,6 +251,9 @@ not the minimal tier, which is not launched.
   and `weight_rules.cxx`), so every run in the folder uses the same settings.
 - `index.csv` now keeps the rows of earlier batches in the same folder (`write_index` merges by
   folder name), so it lists all 90 runs.
+- Added 14 Dec, 22:19: `som_2x2_raw` and `som_4x4_raw` (5 reps each, 10 runs). With them, the raw SOM
+  ladder covers K = 3, 4, 9, 16, 45, and scaled and raw can be compared at K = 4, 9 and 16. That
+  makes 20 configurations and 100 runs in the folder.
 
 - **Size:** 13 configurations × 5 replicates = 65 runs (90 with the extension).
   - The runner reuses a baseline only if it returned the requested number of genomes (±10), so

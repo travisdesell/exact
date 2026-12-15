@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the configs of an ablation folder (quick + quick_extra: 18 configs on wind).
+"""Compare the configs of an ablation folder (quick + quick_extra: 20 configs on wind).
 
     python3 scripts/ablation/compare_quick.py OUT_ROOT [--min-reps 5]
 
@@ -26,13 +26,14 @@ import ablation  # noqa: E402
 GROUPS = [
     ("Island ladder (N = 45, K = 1..15)", ["isl_1x45", "isl_3x15", "isl_5x9", "isl_9x5", "isl_15x3"]),
     ("K = 3: islands against SOM", ["isl_3x15", "som_1x3_raw"]),
-    ("K = 4: SOM against cellular", ["som_2x2_scaled", "cel_2x2"]),
+    ("K = 4: SOM against cellular", ["som_2x2_scaled", "som_2x2_raw", "cel_2x2"]),
     ("K = 9: every family", ["isl_9x5", "som_3x3_scaled", "som_3x3_raw", "som_3x3_inclusion",
                              "map_3x3c5", "cel_3x3"]),
-    ("K = 16: SOM against cellular", ["som_4x4_scaled", "cel_4x4"]),
+    ("K = 16: SOM against cellular", ["som_4x4_scaled", "som_4x4_raw", "cel_4x4"]),
     ("K = 45: one genome per niche", ["map_9x5", "som_5x9_raw", "cel_5x9"]),
     ("SOM ladder, scaled (K = 4, 9, 16)", ["som_2x2_scaled", "som_3x3_scaled", "som_4x4_scaled"]),
-    ("SOM ladder, raw (K = 3, 9, 45)", ["som_1x3_raw", "som_3x3_raw", "som_5x9_raw"]),
+    ("SOM ladder, raw (K = 3, 4, 9, 16, 45)", ["som_1x3_raw", "som_2x2_raw", "som_3x3_raw", "som_4x4_raw",
+                                                "som_5x9_raw"]),
     ("Cellular ladder (K = 4, 9, 16, 45)", ["cel_2x2", "cel_3x3", "cel_4x4", "cel_5x9"]),
     ("MAP-Elites: 45 cells of 1 against 9 cells of 5", ["map_9x5", "map_3x3c5"]),
 ]

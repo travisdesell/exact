@@ -278,12 +278,14 @@ STANDALONE_TIERS = {
     # SOM 1x3 (K = 3, 15 genomes per unit on average) and 5x9 (45 units of 1), both at the raw
     # distance, and the cellular EA at N = 45 (the user's "cel 45x1"; islands are fully connected,
     # so it is cel_5x9). Run it with --borrow off, as the quick SOM arms. Not the minimal tier.
+    # SOM 2x2 and 4x4 at the raw distance were added on 14 Dec, after the first 25 runs, so the raw
+    # SOM ladder covers K = 3, 4, 9, 16, 45 and the distance can be compared at K = 4 and 16 too.
     "quick_extra": dict(
         reps=5, datasets=["wind"],
         islands=[(5, 9)],
         island_variants=[],
         map_elites=[(3, 3, 5)],
-        som=[((1, 3), "raw"), ((5, 9), "raw")],
+        som=[((1, 3), "raw"), ((5, 9), "raw"), ((2, 2), "raw"), ((4, 4), "raw")],
         som_design=[],
         cellular=[(5, 9)],
         fixed_flags=PURE_EXAMM,
