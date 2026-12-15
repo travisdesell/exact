@@ -196,7 +196,7 @@ static void test_node_weight_normalisation() {
     double d_both = SomVectorSpace::node_block_distance(base, both_differ, counts);
     check(std::fabs(d_both - delta * std::sqrt(2.0)) < 1e-12, "two differing nodes add in quadrature");
 
-    // mu_i = 1 / n_i is taken per node slice: weights at a slice boundary are scaled by their own
+    // s_i = 1 / n_i is taken per node slice: weights at a slice boundary are scaled by their own
     // node's count, never a neighbour's. Layout {1, 3, 2}: slots 0 | 1 2 3 | 4 5.
     const vector<int32_t> mixed_counts = {1, 3, 2};
     vector<double> zeros(6, 0.0);
@@ -205,10 +205,10 @@ static void test_node_weight_normalisation() {
         v[slot] = delta;
         return SomVectorSpace::node_block_distance(zeros, v, mixed_counts);
     };
-    check(std::fabs(one_slot(0) - delta) < 1e-12, "slot 0 belongs to the 1-weight node: mu = 1");
-    check(std::fabs(one_slot(1) - delta / std::sqrt(3.0)) < 1e-12, "first slot of the 3-weight node: mu = 1/3");
-    check(std::fabs(one_slot(3) - delta / std::sqrt(3.0)) < 1e-12, "last slot of the 3-weight node: mu = 1/3");
-    check(std::fabs(one_slot(4) - delta / std::sqrt(2.0)) < 1e-12, "first slot of the 2-weight node: mu = 1/2");
+    check(std::fabs(one_slot(0) - delta) < 1e-12, "slot 0 belongs to the 1-weight node: s = 1");
+    check(std::fabs(one_slot(1) - delta / std::sqrt(3.0)) < 1e-12, "first slot of the 3-weight node: s = 1/3");
+    check(std::fabs(one_slot(3) - delta / std::sqrt(3.0)) < 1e-12, "last slot of the 3-weight node: s = 1/3");
+    check(std::fabs(one_slot(4) - delta / std::sqrt(2.0)) < 1e-12, "first slot of the 2-weight node: s = 1/2");
 
     // Edges stay unnormalised: one weight each, plain L2.
     SomVectorSpace space;

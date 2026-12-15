@@ -22,10 +22,10 @@ class RNN_Genome;
  * How a genome is encoded and how two encodings are compared (--som_distance).
  *
  *   SOM_DISTANCE_SCALED    Weight encoding. Node i's squared weight differences are scaled by
- *                          mu_i = 1 / n_i, n_i being that node's own weight count, so a 9-11-weight
+ *                          s_i = 1 / n_i, n_i being that node's own weight count, so a 9-11-weight
  *                          gated node counts the same as a 1-weight simple node:
- *                          node_block_distance + euclidean(edges). mu_i comes from the node; there
- *                          is no global coefficient.
+ *                          node_block_distance + euclidean(edges). s_i, the node scale, comes from
+ *                          the node; there is no global coefficient.
  *   SOM_DISTANCE_RAW       Weight encoding, plain Euclidean over every weight of the node and
  *                          edge blocks together: sqrt(|node_a - node_b|^2 + |edge_a - edge_b|^2).
  *                          Gated nodes weigh in by their weight count.
@@ -69,7 +69,7 @@ class SomVectorSpace {
     size_t node_vector_size;
     size_t edge_vector_size;
 
-    // One entry per node-vector slot: mu_i = 1 / n_i of the node that owns the slot, so slot k of
+    // One entry per node-vector slot: s_i = 1 / n_i of the node that owns the slot, so slot k of
     // node i's slice holds 1 / node_weight_counts[i]. Kept the same length as the node vector by
     // expand_from_genome() (append) and recompute_sizes() (rebuild after compress). Read only by
     // the scaled distance, which then needs one flat pass and no division.
@@ -79,7 +79,7 @@ class SomVectorSpace {
 
     // Slots a node innovation takes in the node vector: its weight count, or 1 under inclusion.
     int32_t node_slot_width(int32_t catalog_index) const;
-    // mu_i of a node innovation: 1 / its weight count (1 if it has none, which only inclusion lays out).
+    // s_i of a node innovation: 1 / its weight count (1 if it has none, which only inclusion lays out).
     double node_slot_scale(int32_t catalog_index) const;
     void recompute_sizes();
     size_t node_offset(int32_t catalog_index) const;
@@ -94,7 +94,7 @@ class SomVectorSpace {
     const vector<int32_t>& get_edge_innovations() const;
     /** Weights per node innovation, parallel to get_node_innovations(), in every mode. */
     const vector<int32_t>& get_node_weight_counts() const;
-    /** mu_i = 1 / n_i per node-vector slot, the same length as the node vector. */
+    /** s_i = 1 / n_i per node-vector slot, the same length as the node vector. */
     const vector<double>& get_node_slot_scales() const;
 
     /** Per-slot scales for a layout: n_i copies of 1 / n_i for each node i, in catalog order. */
@@ -125,7 +125,7 @@ class SomVectorSpace {
      * Distance between two encodings under the current mode:
      * combine(node_distance(node_a, node_b), edge_distance(edge_a, edge_b)).
      * Scaled: node_block_distance + euclidean(edges), where the node block scales each node's
-     * slice by mu_i = 1 / n_i from the catalog's per-node weight counts.
+     * slice by s_i = 1 / n_i from the catalog's per-node weight counts.
      * Prototypes and encodings stay raw; only distance normalises.
      * Raw and inclusion: plain Euclidean over both blocks together.
      */
@@ -173,8 +173,8 @@ class SomVectorSpace {
 
     /**
      * Definition, walking the layout node by node:
-     * sqrt( sum over nodes i of mu_i * (sum of squared differences over node i's weights) ),
-     * mu_i = 1 / weight_count_i. Each node's slice is contiguous and scaled only by its own count.
+     * sqrt( sum over nodes i of s_i * (sum of squared differences over node i's weights) ),
+     * s_i = 1 / weight_count_i. Each node's slice is contiguous and scaled only by its own count.
      * A 10-weight gated node and a 1-weight simple node with the same per-weight difference
      * contribute equally. Entries past the end of the layout (or of the shorter vector) are
      * compared against zeros, unnormalised, matching euclidean(). Kept as the reference the
