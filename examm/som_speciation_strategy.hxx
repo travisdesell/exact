@@ -1,0 +1,508 @@
+#ifndef EXAMM_SOM_SPECIATION_STRATEGY_HXX
+#define EXAMM_SOM_SPECIATION_STRATEGY_HXX
+
+#include <chrono>
+#include <cmath>
+#include <fstream>
+using std::ofstream;
+#include <functional>
+using std::function;
+#include <map>
+using std::map;
+
+#include <random>
+using std::minstd_rand0;
+using std::uniform_real_distribution;
+
+#include <string>
+using std::string;
+
+#include <vector>
+using std::vector;
+
+#include "island.hxx"
+#include "niche_topology.hxx"
+#include "rnn/rnn_genome.hxx"
+#include "som_unit.hxx"
+#include "som_vector_space.hxx"
+#include "speciation_strategy.hxx"
+
+/**
+ * SMEA-style speciation: a 2D SOM grid of niches.
+ *
+ * Each cell has a SomUnit (node/edge weight vectors) and an Island (capped local
+ * population). On insert, the genome is encoded, the BMU is found by
+ * SomVectorSpace distance, SOM weights are updated in the neighborhood, and the
+ * genome is inserted into the BMU's Island.
+ *
+ * Generation: while the population is filling (fewer than K * niche_size genomes
+ * generated, or none evaluated yet) children are mutations of the seed genome and
+ * carry group id -1. After that, the target unit is chosen round robin over
+ * occupied units only. Only evaluated genomes ever reach insert_genome, so the
+ * map learns only from evaluated genomes and evaluated_genomes counts real
+ * evaluations.
+ *
+ * Prototypes start at the seed genome's encoding plus U(-noise, noise), drawn from
+ * a SOM-only random stream so the evolutionary stream is untouched (D13).
+ *
+ * Parent selection for a target unit t (the toy's rule, EXAMM's operator rates):
+ *   - with P(mutation): mutate a random genome of t;
+ *   - with P(intra crossover): both parents come from t (needs >= 2 genomes there);
+ *   - with P(inter crossover): take a random genome of t and a partner from the
+ *     mating pool: the occupied out-neighbours of t in the mating topology (T3,
+ *     --som_mating_topology, a NicheTopology over the units). Units do not need to be
+ *     full to breed. If no neighbour is occupied, the fallback (--topology_fallback) is
+ *       widen (default): grow the pool one step at a time until it holds an occupied
+ *         unit; no occupied unit reachable -> mutation (no_partner_mutation);
+ *       intra: intra-unit crossover if t holds >= 2 genomes, else mutation;
+ *       mutation: mutation.
+ *   - partner = a random genome of the pool (default) or the best genome of a random
+ *     pool unit (island rule, for the ablation).
+ *
+ * The default topology is lattice <width> <height> <mating_radius> wrap|bounded: every unit
+ * within Manhattan distance r, as before T3. With widen, a lattice topology widens the radius
+ * r, r+1, r+2, ... on the unit grid (the pre-T3 loop); every other topology widens by hops
+ * 2, 3, ... along its own edges. So default runs reproduce pre-T3 runs exactly, and an explicit
+ * "lattice w h r" equals --som_mating_radius r, with one exception kept for identity: with a
+ * --som_mating_radius above the lattice diameter the implicit default keeps the pre-T3 empty
+ * pool (every inter draw takes the fallback), while an explicit "lattice w h r" pools every
+ * other unit. With r = 1 that never happens on a grid of >= 2 units.
+ *
+ * The mating topology only decides who may mate. The learning neighbourhood (sigma, which
+ * prototypes move on an insert) and the map health metrics stay on the lattice and
+ * --som_no_wraparound, whatever the topology.
+ *
+ * The rates are EXAMM's, as the islands' (OperatorRates in process_arguments.cxx): mutation
+ * 0.70, intra 0.20, inter 0.10, and 0.70 / 0.30 / 0 with one unit. For an islands-vs-SOM
+ * comparison also set --som_partner best (the best genome of the other niche, the island
+ * partner rule).
+ *
+ * Lattice distances wrap around (2D torus, D2) unless wraparound is switched off:
+ * Euclidean for the learning kernel, Manhattan for the mating radius.
+ */
+enum SomPartnerRule { SOM_PARTNER_RANDOM = 0, SOM_PARTNER_BEST = 1 };
+
+/**
+ * What an inter-unit crossover does when no neighbour of the target unit in the mating topology
+ * is occupied (--topology_fallback). SOM-local for now; the island strategy (T2) has the same flag
+ * name and values, but the SOM default is widen (pre-T3 behaviour) where the islands' is intra.
+ */
+enum SomTopologyFallback { SOM_FALLBACK_WIDEN = 0, SOM_FALLBACK_INTRA = 1, SOM_FALLBACK_MUTATION = 2 };
+
+/** Why a child's partner did not come from the target's direct neighbours (Fallback column). */
+enum SomFallbackReason {
+    SOM_REASON_NONE = 0,      // no fallback: not an inter draw, or a partner among the neighbours
+    SOM_REASON_WIDENED = 1,   // widen found a partner beyond the direct neighbours
+    SOM_REASON_INTRA = 2,     // no partner: intra-unit crossover instead
+    SOM_REASON_MUTATION = 3,  // no partner: mutation instead (logged as no_partner_mutation)
+};
+
+/** How a child was bred, recorded at generation and written to the genome log on insert (G13). */
+enum SomOperator {
+    SOM_OP_UNKNOWN = 0,     // not generated by this strategy (e.g. inserted directly by a test)
+    SOM_OP_FILL = 1,        // fill phase: the seed with random weights, or a mutation of it
+    SOM_OP_MUTATION = 2,
+    SOM_OP_INTRA = 3,       // both parents from the target unit
+    SOM_OP_INTER = 4,       // one parent from the target unit, the partner from its mating pool
+    SOM_OP_NO_PARTNER = 5,  // crossover drawn, no partner anywhere -> mutation
+};
+
+struct SomGenerationRecord {
+    SomOperator op;
+    int32_t target_unit;   // -1 while filling
+    int32_t partner_unit;  // inter crossover only, else -1
+    int32_t partner_hops;  // hops from target to partner in the mating topology, else -1
+    SomFallbackReason fallback;
+};
+
+/** Map health at one moment, computed over the living genomes (G14). */
+struct SomMapHealth {
+    int32_t living;
+    int32_t occupied_units;
+    double max_unit_share;      // largest unit size / living: near 1 means the map has collapsed
+    double quantisation_error;  // mean descriptor distance of each genome to its BMU
+    double topographic_error;   // share of genomes whose first and second BMUs are not lattice neighbours
+    double misfiled_share;      // share of genomes whose BMU now differs from the unit holding them
+};
+
+class SomSpeciationStrategy : public SpeciationStrategy {
+   private:
+    int32_t generation_unit;  // round-robin cursor over units
+    int32_t grid_width;
+    int32_t grid_height;
+    int32_t number_units;
+    int32_t max_niche_size;       // largest unit capacity
+    int32_t population_size;      // N: total capacity, fixed while K varies (G9)
+    vector<int32_t> unit_capacity;  // N/K per unit; the first N mod K units hold one more
+
+    double mutation_rate;
+    double intra_niche_crossover_rate;
+    double inter_niche_crossover_rate;
+
+    int32_t generated_genomes;
+    int32_t evaluated_genomes;
+    int32_t num_mutations;
+    int32_t compress_interval;
+
+    double learning_rate;
+    double neighborhood_radius;
+    double learning_rate_decay;
+    double radius_decay;
+
+    double prototype_noise;   // half-width of the uniform noise added to the seed encoding
+    uint32_t som_seed;        // seed of the SOM-only random stream
+    string som_seed_source;   // "--som_seed", "clock", or "built-in default" if never set
+    minstd_rand0 som_generator;
+    bool population_initialized;
+
+    int32_t mating_radius;       // r of the default mating topology, lattice w h r
+    SomPartnerRule partner_rule;
+    bool wraparound;             // torus (true) or bounded grid: learning kernel, map health, default topology
+
+    // T3: who may mate. NULL until initialize_population() or set_parent_selection() builds the
+    // default lattice; set_mating_topology() replaces it and is never overwritten after that.
+    NicheTopology* mating_topology;
+    bool explicit_topology;
+    SomTopologyFallback topology_fallback;
+    void build_default_topology();
+    int32_t lattice_diameter() const;
+    /**
+     * True when the implicit default lattice has a radius above the lattice diameter. The pre-T3
+     * loop gave an empty pool then (every inter draw fell back), while "lattice w h r" pools every
+     * other unit; copy_partner keeps the old empty pool for the implicit default only.
+     */
+    bool legacy_empty_pool() const;
+
+    // Operators actually used, for the strategy log (Patterson et al. saw crossover run far
+    // below its configured rate, so the realised rates are logged, not assumed).
+    int32_t count_mutation;
+    int32_t count_intra_crossover;
+    int32_t count_inter_crossover;
+    int32_t count_no_partner;     // inter crossover drawn but no partner anywhere -> mutation
+    int32_t count_pool_widened;   // partner found only after widening (widen fallback)
+    int32_t count_fallback_intra;  // no partner, intra-unit crossover instead (intra fallback)
+
+    // Logging (G13, G14). Files are opened by set_log_directory(); NULL means no CSV output.
+    ofstream* genome_log;
+    ofstream* map_log;
+    int32_t health_interval;  // write a map health row every this many inserts (0 = never)
+    map<int32_t, SomGenerationRecord> pending;  // generation id -> how it was bred, until inserted
+
+    // Live SOM dashboard under <log_dir>/som_viz/ (som.html + som.json rewritten every
+    // viz_interval inserts; 0 = no dashboard).
+    string viz_directory;
+    int32_t viz_interval;
+    int32_t last_bmu;
+    void write_som_html() const;
+    void write_som_viz();
+
+    // Insert outcomes: cumulative, and since the last map health row.
+    int32_t total_migrations;  // BMU differs from the unit the child was bred for
+    int32_t total_evictions;   // inserting pushed another genome out of its unit
+    int32_t total_rejected;    // the unit did not keep the genome
+    int32_t window_inserts;
+    int32_t window_migrations;
+    int32_t window_evictions;
+    int32_t window_rejected;
+    double window_node_distance;  // sums of the BMU distance components (node vs edge share)
+    double window_edge_distance;
+
+    // Membership (G8, D8): after each insert, move every genome to its current BMU and trim
+    // overfull units (the toy's reassign), or leave genomes where they were inserted (sticky).
+    bool reassign_membership;
+    int32_t total_reassign_moves;      // genomes moved to a new unit by re-assignment
+    int32_t total_reassign_evictions;  // genomes dropped because their new unit was full (or a duplicate)
+    int32_t window_reassign_moves;
+    int32_t window_reassign_evictions;
+
+    // Empty-slot borrowing (G20): see set_borrow_capacity().
+    bool borrow_capacity;
+    int32_t total_reclaims;   // inserts that dropped a borrowed genome from another unit
+    int32_t window_reclaims;
+    ofstream* population_log;  // every living genome at each map health row (som_population_log.csv)
+
+    // Overhead (G15), in seconds of the master's time.
+    std::chrono::steady_clock::time_point start_time;
+    double som_insert_seconds;    // catalogue, encode, BMU, update and compress
+    double som_select_seconds;    // round robin and mating pool
+    double som_health_seconds;    // map health rows
+    double som_reassign_seconds;  // re-assignment after each insert
+
+    RNN_Genome* seed_genome;
+    RNN_Genome* global_best_genome;
+
+    SomVectorSpace vector_space;
+    vector<SomUnit> units;
+    vector<Island*> niches;
+
+    vector<string> possible_node_types;
+
+    int32_t row_of(int32_t index) const;
+    int32_t col_of(int32_t index) const;
+    double grid_distance(int32_t a, int32_t b) const;
+    int32_t find_bmu(const vector<double>& node_vector, const vector<double>& edge_vector) const;
+    void update_neighborhood(int32_t bmu, const vector<double>& node_vector, const vector<double>& edge_vector);
+    void maybe_compress();
+    vector<RNN_Genome*> collect_living_genomes() const;
+    vector<int32_t> unit_sizes() const;
+
+    /**
+     * A copy of a partner for target_unit from its mating pool, or NULL if the pool is empty
+     * (after widening, under widen). partner_unit, partner_hops and widened describe the draw
+     * (-1, -1, false when NULL).
+     */
+    RNN_Genome* copy_partner(
+        int32_t target_unit, uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
+        int32_t& partner_unit, int32_t& partner_hops, bool& widened
+    );
+
+    int32_t fill_size() const;
+    int32_t number_living_genomes() const;
+    bool is_filling() const;
+    /** Next unit holding at least one genome, round robin; -1 if every unit is empty. */
+    int32_t next_occupied_unit();
+
+    RNN_Genome* generate_for_filling(
+        uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
+        function<void(int32_t, RNN_Genome*)>& mutate
+    );
+    RNN_Genome* generate_for_unit(
+        int32_t target_unit, uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
+        function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover,
+        SomGenerationRecord& record
+    );
+
+    double current_alpha() const;
+    double current_sigma() const;
+    void write_map_health();
+
+    /**
+     * G8: recompute every living genome's BMU; units that lose or gain a genome are rebuilt
+     * best-first at their capacity, so an overfull unit drops its worst. Returns the moves and
+     * evictions of this pass.
+     */
+    void reassign(int32_t& moves, int32_t& evictions);
+
+    /** Island capacity of a unit: its own capacity, or N when borrowing (the pool caps the total). */
+    int32_t island_capacity(int32_t unit) const;
+    /**
+     * Borrowing on: trims the population to N by borrow_keep_counts(). Units that lose genomes
+     * are rebuilt; removed gets (generation id, unit) of every genome dropped.
+     */
+    void enforce_population_cap(vector<std::pair<int32_t, int32_t>>& removed);
+    void write_population_snapshot();
+
+   public:
+    SomSpeciationStrategy(
+        int32_t _grid_width, int32_t _grid_height, int32_t _max_niche_size, double _mutation_rate,
+        double _intra_niche_crossover_rate, double _inter_niche_crossover_rate, RNN_Genome* _seed_genome,
+        int32_t _num_mutations, double _learning_rate, double _neighborhood_radius, double _learning_rate_decay,
+        double _radius_decay, int32_t _compress_interval, const vector<string>& _possible_node_types
+    );
+
+    /**
+     * Descriptor encoding and distance (--som_distance): scaled (default), raw or inclusion;
+     * see SomDistanceMode. Must be called before initialize_population(); later calls are
+     * ignored with a warning.
+     */
+    void set_distance_mode(SomDistanceMode mode);
+
+    /**
+     * Prototype initialisation: seed encoding plus U(-noise, noise) per entry, drawn from
+     * a SOM-only stream seeded with seed. Must be called before initialize_population()
+     * (EXAMM's constructor calls it). source records where the seed came from ("--som_seed" or
+     * "clock") for the log and seeds.csv. Defaults: noise 0.1, seed 7 ("built-in default");
+     * process_arguments.cxx passes a clock seed when --som_seed is absent.
+     */
+    void set_prototype_initialization(double noise, uint32_t seed, string source = "set in code");
+
+    string get_seed_information() const override;
+
+    /**
+     * Parent selection (G2, G3, D2). radius >= 1 is the starting mating radius r; rule picks
+     * the partner (random member or best of a random unit); wrap selects torus or bounded
+     * grid. Defaults: r = 1, random partner, torus.
+     */
+    void set_parent_selection(int32_t radius, SomPartnerRule rule, bool wrap);
+
+    /**
+     * T3 (--som_mating_topology): the mating topology over the units, from a NicheTopology spec
+     * such as {"ring"}, {"torus", "3", "3"} or {"lattice", "3", "3", "1", "bounded"} (lattice is
+     * width first, as units are). Exits via Log::fatal on a bad spec. seed only matters for
+     * random graphs. Overrides the default lattice from set_parent_selection(), before or after.
+     */
+    void set_mating_topology(const vector<string>& spec, uint32_t seed = 1);
+    /** The current mating topology (builds the default lattice if none is set yet). */
+    const NicheTopology& get_mating_topology();
+
+    /** T3 (--topology_fallback widen|intra|mutation): see SomTopologyFallback. Default widen. */
+    void set_topology_fallback(SomTopologyFallback fallback);
+    SomTopologyFallback get_topology_fallback() const;
+    static bool parse_topology_fallback(const string& name, SomTopologyFallback& fallback);
+    static const char* topology_fallback_name(SomTopologyFallback fallback);
+    static const char* fallback_reason_name(SomFallbackReason reason);
+
+    /**
+     * G9: fix the total population N and split it over the K units, N/K each, the first
+     * N mod K units holding one more. Overrides the per-unit niche size given to the
+     * constructor (which otherwise sets N = K * niche size). Must be called before
+     * initialize_population(); N must be >= K.
+     */
+    void set_population_size(int32_t n);
+    int32_t get_population_size() const;
+    int32_t get_unit_capacity(int32_t unit) const;
+
+    /** Read-only views for tests and logging. */
+    const vector<SomUnit>& get_units() const;
+    int32_t get_unit_size(int32_t unit) const;
+    /** The genomes a unit holds (owned by the strategy; do not delete). */
+    vector<RNN_Genome*> get_unit_genomes(int32_t unit) const;
+    int32_t get_number_units() const;
+    int32_t get_count_mutation() const;
+    int32_t get_count_intra_crossover() const;
+    int32_t get_count_inter_crossover() const;
+    int32_t get_count_no_partner() const;
+    int32_t get_count_pool_widened() const;
+    int32_t get_count_fallback_intra() const;
+
+    ~SomSpeciationStrategy();
+
+    /**
+     * G13, G14: write som_genome_log.csv (one row per insert) and som_map_log.csv (one row
+     * every health_interval inserts) into dir, which is created if missing. Without this
+     * call no CSV is written.
+     *
+     * Unless the viz interval is 0, also creates dir/som_viz/som.html (static dashboard) and
+     * rewrites dir/som_viz/som.json every viz-interval inserts so the map can be watched live in
+     * a browser.
+     */
+    void set_log_directory(const string& dir);
+    /** Directory of the live dashboard, or empty if it is off or logging was never enabled. */
+    string get_viz_directory() const;
+    /**
+     * Inserts between dashboard rewrites (--som_viz_interval; default 0 = no dashboard, 1 = every
+     * insert). Off by default: each rewrite serialises every living genome on the master's
+     * critical path (about 2 ms at N = 45), which would add to measured overhead and timing.
+     * Must be set before set_log_directory() to turn the dashboard on; setting 0 afterwards stops
+     * the rewrites and leaves the files already written.
+     */
+    void set_viz_interval(int32_t interval);
+    /** Inserts between map health rows (default 100; 0 switches the rows off). */
+    void set_health_interval(int32_t interval);
+
+    /** G8: true (default) re-assigns genomes to their current BMU after every insert; false is sticky. */
+    void set_reassign_membership(bool reassign);
+    bool get_reassign_membership() const;
+    int32_t get_total_reassign_moves() const;
+    int32_t get_total_reassign_evictions() const;
+    double get_som_reassign_seconds() const;
+
+    /**
+     * G20, empty-slot borrowing (--som_borrow on|off). Off: every unit holds at most its own
+     * capacity N/K, so the slots of empty units are lost. On: every unit keeps up to its own
+     * capacity, and the free slots of under-full units form one pool shared by the genomes that
+     * do not fit their own unit, fittest first, so up to N genomes live whatever the occupancy.
+     * Genomes always stay in their BMU unit; only capacity moves. A genome arriving at an
+     * under-full unit reclaims a slot: the worst borrowed genome anywhere is dropped. Must be set
+     * before initialize_population(); later calls are ignored with a warning. Off by default: on
+     * wind (3x3 and 4x4, 5 seeds each, 1,000 genomes) borrowing lowered the population's median
+     * MSE but gave a slightly worse best genome (not significant either way).
+     */
+    void set_borrow_capacity(bool borrow);
+    bool get_borrow_capacity() const;
+    /** Inserts that dropped a borrowed genome from another unit (a slot reclaimed). */
+    int32_t get_total_reclaims() const;
+    /** Genomes living beyond their own unit's capacity, summed over units. */
+    int32_t get_borrowed_slots() const;
+
+    /**
+     * Borrowing rule, pure so it can be tested without genomes. unit_fitness[u] holds unit u's
+     * fitnesses best first (lower is better); capacity[u] its own capacity, summing to population.
+     * Returns how many genomes each unit keeps, always a best-first prefix: its own
+     * min(size, capacity), plus the overflow genomes that win the pool of free slots, compared by
+     * fitness across units (ties: lower unit index, then rank). No random draws.
+     */
+    static vector<int32_t> borrow_keep_counts(
+        const vector<vector<double>>& unit_fitness, const vector<int32_t>& capacity, int32_t population
+    );
+
+    /** Map health now, over the living genomes. Encodes every living genome, so not free. */
+    SomMapHealth compute_map_health() const;
+
+    int32_t get_total_migrations() const;
+    int32_t get_total_evictions() const;
+    int32_t get_total_rejected() const;
+    double get_som_insert_seconds() const;
+    double get_som_select_seconds() const;
+    double get_som_health_seconds() const;
+
+    static const char* operator_name(SomOperator op);
+    static string genome_log_header();
+    static string map_log_header();
+
+    /** Lattice helpers, pure so they can be tested without genomes. Units are row-major. */
+    static double lattice_euclidean(int32_t a, int32_t b, int32_t width, int32_t height, bool wrap);
+    static int32_t lattice_manhattan(int32_t a, int32_t b, int32_t width, int32_t height, bool wrap);
+    /**
+     * Occupied units u != target with lattice_manhattan(target, u) <= r, starting at r = radius
+     * and widening by 1 until the pool is non-empty or r exceeds the lattice diameter.
+     * used_radius (if not NULL) receives the r that produced the pool.
+     */
+    static vector<int32_t> mating_pool_units(
+        int32_t target, int32_t radius, const vector<int32_t>& unit_sizes, int32_t width, int32_t height, bool wrap,
+        int32_t* used_radius
+    );
+
+    /**
+     * T3: occupied out-neighbours of target in topology, ascending. If there are none and widen
+     * is true, the pool grows one step at a time until it holds an occupied unit: on a
+     * "lattice w h r [mode]" topology every occupied unit within Manhattan r+1, r+2, ... (the
+     * steps of mating_pool_units), on any other topology every occupied unit within 2, 3, ...
+     * hops. widened (if not NULL) is set when the pool needed a step beyond the neighbours.
+     * hops_from_target (if not NULL) receives the hop distance of every unit from target along
+     * the topology's edges (0 for target, -1 unreachable).
+     */
+    static vector<int32_t> topology_pool_units(
+        const NicheTopology& topology, int32_t target, const vector<int32_t>& unit_sizes, bool widen,
+        bool* widened, vector<int32_t>* hops_from_target
+    );
+
+    int32_t get_generated_genomes() const override;
+    int32_t get_evaluated_genomes() const override;
+
+    double get_best_fitness() override;
+    double get_worst_fitness() override;
+    RNN_Genome* get_best_genome() override;
+    RNN_Genome* get_worst_genome() override;
+
+    int32_t insert_genome(RNN_Genome* genome) override;
+
+    RNN_Genome* generate_genome(
+        uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
+        function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
+    ) override;
+
+    void print(string indent = "") const override;
+
+    /** End of run (INFO): mating topology, fallback and the operator / fallback counts. */
+    void log_run_summary() const override;
+
+    string get_strategy_information_headers() const override;
+    string get_strategy_information_values() const override;
+
+    string get_size_information_headers() override;
+    string get_size_information_values() override;
+    string get_best_genome_size_information_headers() override;
+    string get_best_genome_size_information_values() override;
+    string get_global_best_genome_size_information_headers() override;
+    string get_global_best_genome_size_information_values() override;
+    string generate_genome_size_headers() override;
+    string generate_genome_size_values(RNN_Genome* new_genome, int32_t generated_genomes) override;
+
+    RNN_Genome* get_global_best_genome() override;
+    void initialize_population(function<void(int32_t, RNN_Genome*)>& mutate) override;
+    RNN_Genome* get_seed_genome() override;
+    void save_entire_population(string output_path) override;
+};
+
+#endif

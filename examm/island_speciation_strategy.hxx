@@ -12,8 +12,10 @@ using std::uniform_real_distribution;
 using std::string;
 
 #include "island.hxx"
+#include "niche_topology.hxx"
 #include "rnn/rnn_genome.hxx"
 #include "speciation_strategy.hxx"
+#include "topology_fallback.hxx"
 
 class IslandSpeciationStrategy : public SpeciationStrategy {
    private:
@@ -56,6 +58,42 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     double harada_selection_ratio;
     int32_t is_sweet;
 
+    // Early start (--seed_islands): only the first seed_islands empty islands start from the seed
+    // genome; every other empty island is filled with offspring of genomes on the islands that
+    // already hold some, so mutation and crossover start before every island has had a seed.
+    int32_t seed_islands;     // 0 = every island starts from the seed (the original behaviour)
+    int32_t seeds_generated;  // fresh seed genomes handed out so far
+
+    // Islands holding one genome (cellular EA, --island_size 1) cannot supply two parents.
+    int32_t intra_redirected_inter;     // intra-island crossover drawn, done as inter-island
+    int32_t intra_redirected_mutation;  // intra-island crossover drawn, no partner anywhere: mutation
+
+    // SWEET (--is_sweet 1): crossovers that selected from the evaluating pool, and crossovers that
+    // fell back to plain random selection because this island had no genome out for evaluation.
+    int32_t sweet_intra;
+    int32_t sweet_inter;
+    int32_t sweet_empty_pool_intra;
+    int32_t sweet_empty_pool_inter;
+
+    // Mating topology over islands (--topology, T2). Inter-island partners are full neighbours of
+    // the generating island; fully_connected (the default) is EXAMM's original behaviour.
+    NicheTopology topology;
+    TopologyFallback topology_fallback;  // inter drawn, no full neighbour (--topology_fallback)
+    bool repopulate_from_neighbors;      // --repopulate_from neighbors (default all)
+
+    // Inter-island crossover accounting, on full islands only:
+    // inter_drawn = inter_done + inter_fallback_intra + inter_fallback_mutation;
+    // inter_widened counts the inter_done whose partner came from 2+ hops (widen).
+    // Intra draws redirected to inter on one-genome islands (T0) are not in these counts.
+    int32_t inter_drawn;
+    int32_t inter_done;
+    int32_t inter_fallback_intra;
+    int32_t inter_fallback_mutation;
+    int32_t inter_widened;
+    // Repopulation from neighbours that had to look further than one hop, or at every island.
+    int32_t repopulate_widened;
+    int32_t repopulate_all;
+
     // bool seed_genome_was_minimal; /**< is true if we passed in a minimal genome (i.e., are not using transfer
     // learning) */
 
@@ -93,7 +131,9 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
         int32_t _num_mutations, int32_t _islands_to_exterminate, int32_t _max_genomes, bool _repeat_extinction,
         bool _start_filled, bool _transfer_learning, string _transfer_learning_version, int32_t _seed_stirs,
         bool _tl_epigenetic_weights, std::vector<std::string> possible_node_types, int32_t is_harada_selection, 
-        double _harada_selection_ratio, int32_t is_sweet
+        double _harada_selection_ratio, int32_t is_sweet,
+        const vector<string>& _topology_spec = vector<string>{"fully_connected"}, uint32_t _topology_seed = 1,
+        TopologyFallback _topology_fallback = TopologyFallback::INTRA, bool _repopulate_from_neighbors = false
     );
 
     // /**
@@ -111,36 +151,36 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     /**
      * \return the number of generated genomes.
      */
-    int32_t get_generated_genomes() const;
+    int32_t get_generated_genomes() const override;
 
     /**
      * \return the number of inserted genomes.
      */
-    int32_t get_evaluated_genomes() const;
+    int32_t get_evaluated_genomes() const override;
 
     /**
      * Gets the fitness of the best genome of all the islands
      * \return the best fitness over all islands
      */
-    double get_best_fitness();
+    double get_best_fitness() override;
 
     /**
      * Gets the fitness of the worst genome of all the islands
      * \return the worst fitness over all islands
      */
-    double get_worst_fitness();
+    double get_worst_fitness() override;
 
     /**
      * Gets the best genome of all the islands
      * \return the best genome of all islands or NULL if no genomes have yet been inserted
      */
-    RNN_Genome* get_best_genome();
+    RNN_Genome* get_best_genome() override;
 
     /**
      * Gets the the worst genome of all the islands
      * \return the worst genome of all islands or NULL if no genomes have yet been inserted
      */
-    RNN_Genome* get_worst_genome();
+    RNN_Genome* get_worst_genome() override;
 
     /**
      *  \return true if all the islands are full
@@ -152,15 +192,38 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
      */
     int32_t number_filled_islands();
 
+    const char* selection_name(Island* island) const;
+
     /**
-     * \return another full island that is not the first island. Need to have at least 2 full islands.
+     * Inter-island partner candidates of an island: its full neighbours in the topology (for
+     * fully_connected, every other full island, ascending). With the widen fallback and no full
+     * neighbour, the full islands within 2, 3, ... hops. Draws no random numbers.
+     * \param widened set to true if the candidates came from 2+ hops
+     */
+    vector<int32_t> full_partner_candidates(int32_t island, bool* widened) const;
+
+    /**
+     * \return a full neighbour of first_island (widened if --topology_fallback widen), chosen
+     * uniformly. The caller must check full_partner_candidates() is not empty.
      */
     int32_t get_other_full_island(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, int32_t first_island
     );
 
-    void add_evaluating_genome(RNN_Genome* genome);
-    void remove_evaluating_genome(RNN_Genome* genome);
+    /**
+     * Islands to repopulate generation_island from: every full island (--repopulate_from all), or
+     * its full neighbours, widened hop by hop until there are min_count of them, else every full
+     * island (--repopulate_from neighbors). Draws no random numbers.
+     */
+    vector<int32_t> repopulation_sources(int32_t min_count);
+
+    const NicheTopology& get_topology() const;
+    /** Writes topology.csv (niche,neighbor rows) to the output directory; "" writes nothing. */
+    void set_log_directory(const string& dir) const;
+
+    void add_evaluating_genome(RNN_Genome* genome) override;
+    void remove_evaluating_genome(RNN_Genome* genome) override;
+    bool uses_evaluating_genomes() const override;
 
     /**
      * Inserts a <b>copy</b> of the genome into one of the islands handled by this
@@ -173,7 +236,7 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
      * \return a value < 0 if the genome was not inserted, 0 if it was a new best genome
      * for all the islands, or > 0 otherwise.
      */
-    int32_t insert_genome(RNN_Genome* genome);
+    int32_t insert_genome(RNN_Genome* genome) override;
 
     /**
      * find the worst island in the population, the worst island's best genome is the worst among all the islands
@@ -201,7 +264,7 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     RNN_Genome* generate_genome(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
         function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
-    );
+    ) override;
 
     RNN_Genome* generate_for_filled_island(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
@@ -209,7 +272,16 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
     );
     RNN_Genome* generate_for_initializing_island(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
-        function<void(int32_t, RNN_Genome*)>& mutate
+        function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
+    );
+    /**
+     * Fills an empty island with an offspring of genomes on the other non-empty islands: a mutated
+     * copy of a random genome (with the mutation rate), else a crossover of a random genome from one
+     * island with the best genome of another. NULL if no other island holds a genome.
+     */
+    RNN_Genome* generate_from_other_islands(
+        uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
+        function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
     );
     RNN_Genome* generate_for_repopulating_island(
         uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator,
@@ -220,58 +292,58 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
      *
      * \param indent is how much to indent what is printed out
      */
-    void print(string indent = "") const;
+    void print(string indent = "") const override;
 
     /**
      * Gets speciation strategy information headers for logs
      */
-    string get_strategy_information_headers() const;
+    string get_strategy_information_headers() const override;
 
     /**
      * Gets speciation strategy information values for logs
      */
-    string get_strategy_information_values() const;
+    string get_strategy_information_values() const override;
 
 
     /**
      *  Gets speciation strategy information headers for neural network size logs.
     */
-    string get_size_information_headers();
+    string get_size_information_headers() override;
 
     /**
      *  Gets speciation strategy information values for neural network size logs.
     */
-    string get_size_information_values();
+    string get_size_information_values() override;
 
     /**
      * Gets speciation strategy information headers for best genome size logs.
     */
-    string get_best_genome_size_information_headers();
+    string get_best_genome_size_information_headers() override;
 
     /**
      * Gets speciation strategy information headers for global best genome size logs.
     */
-    string get_global_best_genome_size_information_headers();
+    string get_global_best_genome_size_information_headers() override;
 
     /**
      * Gets speciation strategy information values for best genome size logs.
     */
-    string get_best_genome_size_information_values();
+    string get_best_genome_size_information_values() override;
 
     /**
      * Gets speciation strategy information values for global best genome size logs.
     */
-    string get_global_best_genome_size_information_values();
+    string get_global_best_genome_size_information_values() override;
 
     /**
      * Get the complete generate genome headers
      */
-    string generate_genome_size_headers();
+    string generate_genome_size_headers() override;
 
     /**
      * Get the complete generate genome values
      */
-    string generate_genome_size_values(RNN_Genome* new_genome, int32_t generated_genomes);
+    string generate_genome_size_values(RNN_Genome* new_genome, int32_t generated_genomes) override;
 
     /**
      * Island repopulation through two random parents from two seperate islands,
@@ -289,14 +361,23 @@ class IslandSpeciationStrategy : public SpeciationStrategy {
      */
     void repopulate_by_copy_island(int32_t best_island, function<void(int32_t, RNN_Genome*)>& mutate);
 
-    RNN_Genome* get_global_best_genome();
-    RNN_Genome* get_seed_genome();
+    RNN_Genome* get_global_best_genome() override;
+    RNN_Genome* get_seed_genome() override;
 
     void set_erased_islands_status();
-    void initialize_population(function<void(int32_t, RNN_Genome*)>& mutate);
+
+    /** Only the first n empty islands start from the seed genome; 0 (default) = all of them. */
+    void set_seed_islands(int32_t n);
+    int32_t get_intra_redirected_inter() const;
+    int32_t get_intra_redirected_mutation() const;
+    void log_run_summary() const override;
+    string get_run_summary_headers() const override;
+    string get_run_summary_values() const override;
+
+    void initialize_population(function<void(int32_t, RNN_Genome*)>& mutate) override;
     void repopulate();
 
-    void save_entire_population(string output_path);
+    void save_entire_population(string output_path) override;
 };
 
 #endif

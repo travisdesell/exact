@@ -99,6 +99,19 @@ bool Island::is_repopulating() {
     return status == Island::REPOPULATING;
 }
 
+void Island::copy_single_genome_twice(const char* caller, RNN_Genome** genome1, RNN_Genome** genome2) {
+    if (genomes.empty()) {
+        Log::fatal("Island %d: %s called on an empty island\n", id, caller);
+        exit(1);
+    }
+    Log::warning(
+        "Island %d: %s needs two distinct parents but the island holds one genome; using it as both parents\n", id,
+        caller
+    );
+    *genome1 = genomes[0]->copy();
+    *genome2 = genomes[0]->copy();
+}
+
 void Island::copy_random_genome(
     uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, RNN_Genome** genome
 ) {
@@ -143,6 +156,11 @@ void Island::copy_random_genome_harada_selection(
 void Island::copy_two_random_genomes(
     uniform_real_distribution<double>& rng_0_1, minstd_rand0& generator, RNN_Genome** genome1, RNN_Genome** genome2
 ) {
+    if (size() < 2) {
+        // One genome: no two distinct parents (the strategy redirects such draws before getting here).
+        copy_single_genome_twice("copy_two_random_genomes", genome1, genome2);
+        return;
+    }
     int32_t p1 = size() * rng_0_1(generator);
     int32_t p2 = (size() - 1) * rng_0_1(generator);
     if (p2 >= p1) {
@@ -169,6 +187,12 @@ void Island::copy_two_SWEET_genomes(
 
     // --- Convert map to indexable vector ---
     vector<RNN_Genome*> eval_vec = get_evaluating_genomes_vector();
+
+    if (eval_vec.size() == 0 && size() < 2) {
+        // One genome and nothing evaluating: no two distinct parents.
+        copy_single_genome_twice("copy_two_SWEET_genomes", genome1, genome2);
+        return;
+    }
 
     // CASE 1: 0 unevaluated genomes (Fallback to normal island crossover)
     if (eval_vec.size() == 0) {
@@ -241,6 +265,11 @@ void Island::copy_two_SWEET_Harada_genomes(
     
     // Calculate the Harada Pool Size (the "Best" unexplored genomes)
     int32_t total_size = (int32_t)combined_pool.size();
+    if (total_size < 2) {
+        // One genome and nothing evaluating: no two distinct parents.
+        copy_single_genome_twice("copy_two_SWEET_Harada_genomes", genome1, genome2);
+        return;
+    }
     int32_t pool_size = (int32_t)(total_size * harada_selection_ratio);
     
     // Safety checks for pool size
@@ -289,6 +318,11 @@ void Island::copy_two_harada_genomes(
 
     // Calculate pool size (if size is 10 and rs is 0.3, pool is 3)
     int32_t current_island_size = (int32_t)frequency_sorted.size();
+    if (current_island_size < 2) {
+        // One genome: the distinct-parent loop below would never end.
+        copy_single_genome_twice("copy_two_harada_genomes", genome1, genome2);
+        return;
+    }
     int32_t pool_size = (int32_t)(current_island_size * harada_selection_ratio);
     
     if (pool_size < 2) pool_size = 2;
@@ -405,12 +439,20 @@ void Island::do_population_check(int32_t line, int32_t initial_size) {
 
 // Add a genome to this island's evaluating pool when it's sent to a worker
 void Island::add_evaluating_genome(RNN_Genome* genome) {
+    auto it = evaluating_genomes.find(genome->get_generation_id());
+    if (it != evaluating_genomes.end()) {
+        delete it->second;
+    }
     evaluating_genomes[genome->get_generation_id()] = genome;
 }
 
-// Remove a genome from this pool when the worker finishes evaluating it
+// Remove a genome from this pool when the worker finishes evaluating it; the island owns the stored copy
 void Island::remove_evaluating_genome(int32_t genome_id) {
-    evaluating_genomes.erase(genome_id);
+    auto it = evaluating_genomes.find(genome_id);
+    if (it != evaluating_genomes.end()) {
+        delete it->second;
+        evaluating_genomes.erase(it);
+    }
 }
 
 // Convert the map to a vector for your SWEET crossover functions
@@ -589,7 +631,8 @@ int32_t Island::insert_genome(RNN_Genome* genome) {
         status = Island::FILLED;
     }
 
-    Log::info("Island %d: genomes.size(): %d, max_size: %d, status: %d\n", id, genomes.size(), max_size, status);
+    // debug, not info: the SOM strategy re-inserts whole units when it re-assigns (G8, G16).
+    Log::debug("Island %d: genomes.size(): %d, max_size: %d, status: %d\n", id, genomes.size(), max_size, status);
 
     if ((int32_t) genomes.size() > max_size) {
         // island was full before insert so now we need to

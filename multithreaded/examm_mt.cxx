@@ -33,6 +33,8 @@ EXAMM* examm;
 
 WeightUpdate* weight_update_method;
 
+int32_t pad_evaluation_ms = 0;  // --pad_evaluation_ms: equalised evaluation time (bias experiments)
+
 bool finished = false;
 
 vector<vector<vector<double> > > training_inputs;
@@ -42,9 +44,24 @@ vector<vector<vector<double> > > validation_outputs;
 
 void examm_thread(int32_t id) {
     while (true) {
+        // Lock wait is the threaded driver's master queue: time a worker idles before the
+        // single-threaded EXAMM state is free (logged per genome as Wait_Us).
+        std::chrono::steady_clock::time_point wait_started = std::chrono::steady_clock::now();
         examm_mutex.lock();
+        long generate_wait_us = (long) std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - wait_started
+        )
+                                    .count();
         Log::set_id("main");
         RNN_Genome* genome = examm->generate_genome();
+        if (genome != NULL) {
+            examm->add_wait_microseconds(genome->get_generation_id(), generate_wait_us);
+            // SWEET: the island's pool holds a copy while this genome is out for evaluation (as the
+            // MPI master does on send). The worker trains and deletes the original, so never store it.
+            if (examm->uses_evaluating_genomes()) {
+                examm->add_evaluating_genome(genome->copy());
+            }
+        }
         examm_mutex.unlock();
 
         if (genome == NULL) {
@@ -53,14 +70,26 @@ void examm_thread(int32_t id) {
 
         string log_id = "genome_" + to_string(genome->get_generation_id()) + "_thread_" + to_string(id);
         Log::set_id(log_id);
+        std::chrono::steady_clock::time_point evaluation_started = std::chrono::steady_clock::now();
         // genome->backpropagate(training_inputs, training_outputs, validation_inputs, validation_outputs);
         genome->backpropagate_stochastic(
             training_inputs, training_outputs, validation_inputs, validation_outputs, weight_update_method
         );
+        pad_evaluation(evaluation_started, pad_evaluation_ms);
         Log::release_id(log_id);
 
+        wait_started = std::chrono::steady_clock::now();
         examm_mutex.lock();
+        long insert_wait_us = (long) std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - wait_started
+        )
+                                  .count();
         Log::set_id("main");
+        examm->add_wait_microseconds(genome->get_generation_id(), insert_wait_us);
+        // SWEET: out of the evaluating pool before it joins the evaluated population (as in MPI)
+        if (examm->uses_evaluating_genomes()) {
+            examm->remove_evaluating_genome(genome->copy());
+        }
         examm->insert_genome(genome);
         examm_mutex.unlock();
 
@@ -89,6 +118,10 @@ int main(int argc, char** argv) {
 
     int32_t number_threads;
     get_argument(arguments, "--number_threads", true, number_threads);
+    get_argument(arguments, "--pad_evaluation_ms", false, pad_evaluation_ms);
+    if (pad_evaluation_ms > 0) {
+        Log::info("Equalised evaluation time: every evaluation is padded to %d ms\n", pad_evaluation_ms);
+    }
 
     TimeSeriesSets* time_series_sets = NULL;
     time_series_sets = TimeSeriesSets::generate_from_arguments(arguments);
@@ -116,6 +149,7 @@ int main(int argc, char** argv) {
     }
 
     finished = true;
+    examm->write_overhead_summary();
 
     Log::info("completed!\n");
     Log::release_id("main");

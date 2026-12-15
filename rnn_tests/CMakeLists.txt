@@ -82,4 +82,19 @@ target_link_libraries(test_inverse_gp_gradients examm_strategy exact_common exac
 add_executable(test_multiply_gp_gradients test_multiply_gp_gradients.cxx gradient_test.cxx)
 target_link_libraries(test_multiply_gp_gradients examm_strategy exact_common exact_time_series exact_weights examm_nn  ${MYSQL_LIBRARIES} pthread)
 
+add_executable(test_som_vectors test_som_vectors.cxx)
+target_link_libraries(test_som_vectors examm_strategy exact_common exact_time_series exact_weights examm_nn ${MYSQL_LIBRARIES} pthread)
 
+add_executable(test_som_speciation test_som_speciation.cxx)
+target_link_libraries(test_som_speciation examm_strategy exact_common exact_time_series exact_weights examm_nn ${MYSQL_LIBRARIES} pthread)
+
+
+
+add_executable(test_map_elites test_map_elites.cxx)
+target_link_libraries(test_map_elites examm_strategy exact_common exact_time_series exact_weights examm_nn ${MYSQL_LIBRARIES} pthread)
+
+add_executable(test_niche_topology test_niche_topology.cxx)
+target_link_libraries(test_niche_topology examm_strategy exact_common exact_time_series exact_weights examm_nn ${MYSQL_LIBRARIES} pthread)
+
+add_executable(test_island_topology test_island_topology.cxx)
+target_link_libraries(test_island_topology examm_strategy exact_common exact_time_series exact_weights examm_nn ${MYSQL_LIBRARIES} pthread)

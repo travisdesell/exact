@@ -37,6 +37,8 @@ vector<string> arguments;
 EXAMM* examm;
 WeightUpdate* weight_update_method;
 
+int32_t pad_evaluation_ms = 0;  // --pad_evaluation_ms: equalised evaluation time (bias experiments)
+
 bool finished = false;
 
 vector<vector<vector<double> > > training_inputs;
@@ -146,11 +148,19 @@ void master(int32_t max_rank) {
     Log::debug("MAX int32_t: %d\n", numeric_limits<int32_t>::max());
 
     int32_t terminates_sent = 0;
+    // Master busy time: everything after a message arrives (receive, deserialise, generate or
+    // insert, serialise, send). Time inside MPI_Probe is idle. Reported in overhead_summary.csv.
+    double handling_seconds = 0.0;
 
     while (true) {
         // wait for a incoming message
         MPI_Status status;
         MPI_Probe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &status);
+        std::chrono::steady_clock::time_point handling_started = std::chrono::steady_clock::now();
+        auto add_handling = [&]() {
+            handling_seconds +=
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - handling_started).count();
+        };
 
         int32_t source = status.MPI_SOURCE;
         int32_t tag = status.MPI_TAG;
@@ -183,6 +193,8 @@ void master(int32_t max_rank) {
 
                 Log::debug("sent: %d terminates of %d\n", terminates_sent, (max_rank - 1));
                 if (terminates_sent >= max_rank - 1) {
+                    add_handling();
+                    examm->write_overhead_summary(handling_seconds);
                     return;
                 }
 
@@ -197,6 +209,7 @@ void master(int32_t max_rank) {
                 // delete this genome as it will not be used again
                 delete genome;
             }
+            add_handling();
         } else if (tag == GENOME_LENGTH_TAG) {
             Log::debug("received genome from: %d\n", source);
             RNN_Genome* genome = receive_genome_from(source);
@@ -214,6 +227,7 @@ void master(int32_t max_rank) {
 
             // delete the genome as it won't be used again, a copy was inserted
             delete genome;
+            add_handling();
             // this genome will be deleted if/when removed from population
         } else {
             Log::fatal("ERROR: received message from %d with unknown tag: %d", source, tag);
@@ -248,9 +262,11 @@ void worker(int32_t rank) {
             // have each worker write the backproagation to a separate log file
             string log_id = "genome_" + to_string(genome->get_generation_id()) + "_worker_" + to_string(rank);
             Log::set_id(log_id);
+            std::chrono::steady_clock::time_point evaluation_started = std::chrono::steady_clock::now();
             genome->backpropagate_stochastic(
                 training_inputs, training_outputs, validation_inputs, validation_outputs, weight_update_method
             );
+            pad_evaluation(evaluation_started, pad_evaluation_ms);
             Log::release_id(log_id);
 
             // go back to the worker's log for MPI communication
@@ -285,6 +301,11 @@ int main(int argc, char** argv) {
     Log::set_id("main_" + to_string(rank));
     Log::restrict_to_rank(0);
     std::cout << "initailized log!" << std::endl;
+
+    get_argument(arguments, "--pad_evaluation_ms", false, pad_evaluation_ms);
+    if (pad_evaluation_ms > 0) {
+        Log::info("Equalised evaluation time: every evaluation is padded to %d ms\n", pad_evaluation_ms);
+    }
 
     TimeSeriesSets* time_series_sets = NULL;
     time_series_sets = TimeSeriesSets::generate_from_arguments(arguments);

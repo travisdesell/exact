@@ -71,8 +71,20 @@ class SpeciationStrategy {
         function<void(int32_t, RNN_Genome*)>& mutate, function<RNN_Genome*(RNN_Genome*, RNN_Genome*)>& crossover
     ) = 0;
 
-    virtual void add_evaluating_genome(RNN_Genome* genome) {}
-    virtual void remove_evaluating_genome(RNN_Genome* genome) {}
+    /**
+     * SWEET's pool of genomes out for evaluation. The strategy owns the genome it is passed (the
+     * drivers pass a copy) and deletes it, whether it stores it or not.
+     */
+    virtual void add_evaluating_genome(RNN_Genome* genome) {
+        delete genome;
+    }
+    virtual void remove_evaluating_genome(RNN_Genome* genome) {
+        delete genome;
+    }
+    /** \return true if this strategy selects from the evaluating pool (SWEET is on). */
+    virtual bool uses_evaluating_genomes() const {
+        return false;
+    }
 
     /**
      * Prints out all the island's populations
@@ -135,6 +147,32 @@ class SpeciationStrategy {
     virtual void initialize_population(function<void(int32_t, RNN_Genome*)>& mutate) = 0;
     virtual RNN_Genome* get_seed_genome() = 0;
     virtual void save_entire_population(string output_path) = 0;
+
+    /**
+     * Seeds of the strategy's own random streams, as seeds.csv rows "stream,seed,source\n".
+     * Strategies that draw only from EXAMM's generator have none.
+     */
+    virtual string get_seed_information() const {
+        return "";
+    }
+
+    /**
+     * Logs the strategy's end-of-run counters once, when the run finishes. Strategies with no
+     * counters log nothing.
+     */
+    virtual void log_run_summary() const {
+    }
+
+    /**
+     * Extra overhead_summary.csv columns of the strategy's end-of-run counters: headers and values,
+     * each starting with a comma (e.g. ",Inter_Drawn,Inter_Done"), or "" for none.
+     */
+    virtual string get_run_summary_headers() const {
+        return "";
+    }
+    virtual string get_run_summary_values() const {
+        return "";
+    }
 };
 
 #endif

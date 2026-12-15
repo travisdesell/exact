@@ -49,12 +49,17 @@ EXAMM::~EXAMM() {
         genome_stats_log_file->close();
         delete genome_stats_log_file;
     }
+    if (genome_log_file != NULL) {
+        genome_log_file->close();
+        delete genome_log_file;
+    }
 }
 
 EXAMM::EXAMM(
     int32_t _island_size, int32_t _number_islands, int32_t _max_genomes, int32_t _max_wallclock_seconds, SpeciationStrategy* _speciation_strategy,
     WeightRules* _weight_rules, GenomeProperty* _genome_property, string _output_directory, string _save_genome_option, bool _generate_op_log, bool _generate_visualization_json,
-    int32_t _growth_phase_genomes, int32_t _reduction_phase_genomes, int32_t _genome_size_log, int32_t _is_harada_selection, double _harada_selection_ratio, int32_t _is_sweet
+    int32_t _growth_phase_genomes, int32_t _reduction_phase_genomes, int32_t _genome_size_log, int32_t _is_harada_selection, double _harada_selection_ratio, int32_t _is_sweet,
+    uint32_t _seed, string _seed_source
 )
     : island_size(_island_size),
       number_islands(_number_islands),
@@ -69,14 +74,25 @@ EXAMM::EXAMM(
       generate_visualization_json(_generate_visualization_json),
       growth_phase_genomes(_growth_phase_genomes),
       reduction_phase_genomes(_reduction_phase_genomes),
-      genome_size_log(_genome_size_log)
+      genome_size_log(_genome_size_log),
+      seed(_seed),
+      seed_source(_seed_source)
 {
     total_bp_epochs = 0;
+    returned_genomes = 0;
+    total_generate_seconds = 0.0;
+    total_operator_seconds = 0.0;
+    total_strategy_insert_seconds = 0.0;
+    total_insert_seconds = 0.0;
+    total_wait_seconds = 0.0;
+    total_evaluation_seconds = 0.0;
     edge_innovation_count = 0;
     node_innovation_count = 0;
 
-    int32_t seed = std::chrono::system_clock::now().time_since_epoch().count();
+    // The seed comes from --seed or, without it, from the clock (process_arguments.cxx); it is
+    // printed and written to seeds.csv so a run's evolution stream can be repeated.
     generator = minstd_rand0(seed);
+    Log::info("EXAMM seed: %u (%s)\n", seed, seed_source.c_str());
     rng_0_1 = uniform_real_distribution<double>(0.0, 1.0);
     rng_crossover_weight = uniform_real_distribution<double>(-0.5, 1.5);
 
@@ -93,6 +109,7 @@ EXAMM::EXAMM(
 
     speciation_strategy->initialize_population(mutate_function);
     generate_log();
+    write_seeds_file();
     generate_size_count();
     startClock = std::chrono::system_clock::now();
 
@@ -106,6 +123,21 @@ void EXAMM::print() {
     if (Log::at_level(Log::TRACE)) {
         speciation_strategy->print();
     }
+}
+
+void EXAMM::write_seeds_file() {
+    if (output_directory == "") {
+        return;
+    }
+    mkpath(output_directory.c_str(), 0777);
+    ofstream seeds_file(output_directory + "/seeds.csv");
+    if (!seeds_file.is_open()) {
+        Log::error("could not open %s/seeds.csv\n", output_directory.c_str());
+        return;
+    }
+    seeds_file << "Stream,Seed,Source" << endl;
+    seeds_file << "examm," << seed << "," << seed_source << endl;
+    seeds_file << speciation_strategy->get_seed_information();
 }
 
 void EXAMM::generate_log() {
@@ -150,10 +182,20 @@ void EXAMM::generate_log() {
         genome_stats_log_file = new ofstream(output_directory + "/" + "genome_stats_log.csv");
         (*genome_stats_log_file) << "Genome Number, Initial Fitness, Final Fitness, BP Epochs, BP Time (ms)" << endl;
         Log::info("Generating genome stats log\n");
+
+        // One row per genome that comes back from a worker, whatever the strategy, so every arm
+        // of a bias experiment logs the same things: parents (reproductive skew), evaluation time,
+        // size (size drift), fitness and whether the strategy kept it.
+        genome_log_file = new ofstream(output_directory + "/" + "genome_log.csv");
+        (*genome_log_file) << "Returned,Generation_ID,Parent_IDs,Generated_By,Group_ID,Insert_Position,Inserted,"
+                              "Eval_Ms,BP_Epochs,Fitness,Enabled_Nodes,Enabled_Edges,Enabled_Rec_Edges,Weights,"
+                              "Wall_Ms,Generate_Us,Operator_Us,Strategy_Insert_Us,Insert_Us,Wait_Us,Master_Ms"
+                           << endl;
     } else {
         log_file = NULL;
         op_log_file = NULL;
         genome_stats_log_file = NULL;
+        genome_log_file = NULL;
     }
 }
 
@@ -294,10 +336,114 @@ RNN_Genome* EXAMM::get_worst_genome() {
     return speciation_strategy->get_worst_genome();
 }
 
+namespace {
+using examm_clock = std::chrono::steady_clock;
+
+long microseconds_since(examm_clock::time_point start) {
+    return (long) std::chrono::duration_cast<std::chrono::microseconds>(examm_clock::now() - start).count();
+}
+
+// Removes and returns the value stored for key, or 0 if there is none.
+long take(map<int32_t, long>& by_id, int32_t key) {
+    auto it = by_id.find(key);
+    if (it == by_id.end()) {
+        return 0;
+    }
+    long value = it->second;
+    by_id.erase(it);
+    return value;
+}
+}  // namespace
+
+void EXAMM::add_wait_microseconds(int32_t generation_id, long microseconds) {
+    wait_us_by_id[generation_id] += microseconds;
+    total_wait_seconds += microseconds / 1e6;
+}
+
+void EXAMM::write_overhead_summary(double driver_busy_seconds) {
+    double wall_seconds =
+        std::chrono::duration<double>(std::chrono::system_clock::now() - startClock).count();
+    double master_seconds = total_generate_seconds + total_insert_seconds;
+    double busy_fraction = wall_seconds > 0 ? master_seconds / wall_seconds : 0.0;
+    double overhead_per_evaluation =
+        total_evaluation_seconds > 0 ? master_seconds / total_evaluation_seconds : 0.0;
+    Log::info(
+        "Overhead: wall %.1f s, master busy %.2f s (%.3f%% of wall; generate %.2f s of which operators %.2f s, "
+        "insert %.2f s of which strategy %.2f s), worker wait %.2f s, evaluation %.1f s, %d returned\n",
+        wall_seconds, master_seconds, 100.0 * busy_fraction, total_generate_seconds, total_operator_seconds,
+        total_insert_seconds, total_strategy_insert_seconds, total_wait_seconds, total_evaluation_seconds,
+        returned_genomes
+    );
+    speciation_strategy->log_run_summary();
+    if (driver_busy_seconds >= 0) {
+        Log::info(
+            "MPI master busy %.2f s (%.3f%% of wall) including message handling\n", driver_busy_seconds,
+            wall_seconds > 0 ? 100.0 * driver_busy_seconds / wall_seconds : 0.0
+        );
+    }
+    if (output_directory == "") {
+        return;
+    }
+    ofstream out(output_directory + "/overhead_summary.csv");
+    out << "Returned,Wall_S,Generate_S,Operator_S,Strategy_Insert_S,Insert_S,Master_Busy_S,Master_Busy_Fraction,"
+           "Wait_S,Evaluation_S,Master_Per_Evaluation_S,Driver_Busy_S,Driver_Busy_Fraction"
+        << speciation_strategy->get_run_summary_headers() << "\n";
+    out << returned_genomes << "," << wall_seconds << "," << total_generate_seconds << "," << total_operator_seconds
+        << "," << total_strategy_insert_seconds << "," << total_insert_seconds << "," << master_seconds << ","
+        << busy_fraction << "," << total_wait_seconds << "," << total_evaluation_seconds << ","
+        << overhead_per_evaluation << ",";
+    if (driver_busy_seconds >= 0) {
+        out << driver_busy_seconds << "," << (wall_seconds > 0 ? driver_busy_seconds / wall_seconds : 0.0);
+    } else {
+        out << ",";
+    }
+    out << speciation_strategy->get_run_summary_values();
+    out << "\n";
+}
+
+void EXAMM::write_genome_log(
+    RNN_Genome* genome, int32_t insert_position, bool nan_fitness, long strategy_insert_us, long insert_us
+) {
+    int32_t id = genome->get_generation_id();
+    long generate_us = take(generate_us_by_id, id);
+    long operator_us = take(operator_us_by_id, id);
+    long wait_us = take(wait_us_by_id, id);
+    if (genome_log_file == NULL) {
+        return;
+    }
+    string parents;
+    for (size_t i = 0; i < genome->parent_ids.size(); i++) {
+        parents += (i > 0 ? ";" : "") + std::to_string(genome->parent_ids[i]);
+    }
+    string generated_by;
+    for (const auto& entry : *genome->get_generated_by_map()) {
+        generated_by += (generated_by.empty() ? "" : ";") + entry.first;
+    }
+    long wall_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now() - startClock).count();
+    (*genome_log_file) << returned_genomes << "," << genome->get_generation_id() << "," << parents << ","
+                       << generated_by << "," << genome->get_group_id() << ","
+                       << (nan_fitness ? string("nan") : std::to_string(insert_position)) << ","
+                       << (!nan_fitness && insert_position >= 0 ? 1 : 0) << "," << genome->get_bp_time_milliseconds()
+                       << "," << genome->get_bp_iterations() << "," << genome->get_fitness() << ","
+                       << genome->get_enabled_node_count() << "," << genome->get_enabled_edge_count() << ","
+                       << genome->get_enabled_recurrent_edge_count() << "," << genome->get_number_weights() << ","
+                       << wall_ms << "," << generate_us << "," << operator_us << "," << strategy_insert_us << ","
+                       << insert_us << "," << wait_us << ","
+                       << (long) (1000.0 * (total_generate_seconds + total_insert_seconds)) << "\n";
+    genome_log_file->flush();
+}
+
 // this will insert a COPY, original needs to be deleted
 bool EXAMM::insert_genome(RNN_Genome* genome) {
+    examm_clock::time_point insert_started = examm_clock::now();
+    returned_genomes++;
+    total_evaluation_seconds += genome->get_bp_time_milliseconds() / 1000.0;
     // discard genomes with NaN fitness
     if (std::isnan(genome->get_fitness()) || std::isinf(genome->get_fitness())) {
+        long insert_us = microseconds_since(insert_started);
+        total_insert_seconds += insert_us / 1e6;
+        write_genome_log(genome, -1, true, 0, insert_us);
         return false;
     }
 
@@ -310,7 +456,10 @@ bool EXAMM::insert_genome(RNN_Genome* genome) {
 
     // updates EXAMM's mapping of which genomes have been generated by what
     genome->update_generation_map(generated_from_map);
+    examm_clock::time_point strategy_started = examm_clock::now();
     int32_t insert_position = speciation_strategy->insert_genome(genome);
+    long strategy_insert_us = microseconds_since(strategy_started);
+    total_strategy_insert_seconds += strategy_insert_us / 1e6;
     // Log::info("insert to speciation strategy complete, at position: %d\n", insert_position);
 
     // write this genome to disk if it was a new best found genome
@@ -332,7 +481,7 @@ bool EXAMM::insert_genome(RNN_Genome* genome) {
         save_visualization_json(genome, "rnn_genome");
     }
 
-    Log::info("save visualization json complete\n");
+    Log::debug("save visualization json complete\n");
 
     update_op_log_statistics(genome, insert_position);
     Log::debug("update op log statistics complete\n");
@@ -367,6 +516,11 @@ bool EXAMM::insert_genome(RNN_Genome* genome) {
     Log::debug("update op size log statistics\n");
     Log::debug("update log complete\n");
 
+    // Logged last so Insert_Us covers all of the master's insert work (saving, logs, size logs).
+    long insert_us = microseconds_since(insert_started);
+    total_insert_seconds += insert_us / 1e6;
+    write_genome_log(genome, insert_position, false, strategy_insert_us, insert_us);
+
     return insert_position >= 0;
 }
 
@@ -376,6 +530,10 @@ void EXAMM::add_evaluating_genome(RNN_Genome* genome) {
 
 void EXAMM::remove_evaluating_genome(RNN_Genome* genome) {
     speciation_strategy->remove_evaluating_genome(genome);
+}
+
+bool EXAMM::uses_evaluating_genomes() const {
+    return speciation_strategy->uses_evaluating_genomes();
 }
 
 void EXAMM::save_visualization_json(RNN_Genome* genome, string genome_name) {
@@ -508,12 +666,22 @@ RNN_Genome* EXAMM::generate_genome() {
     //     }
     // }
 
-    function<void(int32_t, RNN_Genome*)> mutate_function = [=, this](int32_t max_mutations, RNN_Genome* genome) {
+    examm_clock::time_point generate_started = examm_clock::now();
+    long operator_us = 0;  // time inside mutate/crossover, so selection = generate - operators
+
+    function<void(int32_t, RNN_Genome*)> mutate_function = [&operator_us, this](int32_t max_mutations, RNN_Genome* genome) {
+        examm_clock::time_point started = examm_clock::now();
         this->mutate(max_mutations, genome);
+        operator_us += microseconds_since(started);
     };
 
     function<RNN_Genome*(RNN_Genome*, RNN_Genome*)> crossover_function =
-        [=, this](RNN_Genome* parent1, RNN_Genome* parent2) { return this->crossover(parent1, parent2); };
+        [&operator_us, this](RNN_Genome* parent1, RNN_Genome* parent2) {
+            examm_clock::time_point started = examm_clock::now();
+            RNN_Genome* child = this->crossover(parent1, parent2);
+            operator_us += microseconds_since(started);
+            return child;
+        };
 
     RNN_Genome* genome = speciation_strategy->generate_genome(rng_0_1, generator, mutate_function, crossover_function);
 
@@ -570,6 +738,12 @@ RNN_Genome* EXAMM::generate_genome() {
         // Saving the genome to txt file
         genome->write_manual_txt(output_directory + "/" + "size_log"+ "/" + "generated_genome" + "_" + to_string(genome->get_generation_id()) + ".txt");
     }
+
+    long generate_us = microseconds_since(generate_started);
+    generate_us_by_id[genome->get_generation_id()] = generate_us;
+    operator_us_by_id[genome->get_generation_id()] = operator_us;
+    total_generate_seconds += generate_us / 1e6;
+    total_operator_seconds += operator_us / 1e6;
 
     return genome;
 }
