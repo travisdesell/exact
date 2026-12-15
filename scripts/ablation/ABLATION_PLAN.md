@@ -115,6 +115,9 @@ This is the E4 + E6 + E8 + E9 programme in one design.
   - Natural against padded evaluation time (E10, `--pad_evaluation_ms`).
   - Island ring and torus topologies (E8; these need code).
   - K = 1 SOM against steady state as a correctness check (E0).
+  - Operator-rate ablation (added 15 Dec): sweep the intra/inter crossover split, the same
+    for the SOM, islands and cellular. Every other tier pins one set of rates for all three,
+    so the SOM's effect is measured alone. Needs code: a rate override on `OperatorRates`.
 - **Size:** 2,040 runs for two datasets at B1 (34 configurations with the three borrowing arms; 1,860 without). That is on the order of 10⁴ core-hours (an
   estimate, extrapolated from 2,000-genome runs). It needs the cluster.
 
@@ -198,6 +201,9 @@ take part in the nesting check).
 - **Time:** not measured. As a rough guide, island arms took about 1,500 s with the sanitizer,
   and SOM 3×3 took about 1,600 s per 900 genomes in the pilot. That gives roughly a day and a
   half at 2 runs at a time.
+- **Before launch, decide the pinned operator rates first** (deferred by the user on 15 Dec):
+  EXAMM's 0.20 / 0.10 or the majority's 0.225 / 0.075. See "Still to do before the paper"
+  below. Then rebuild `build_noasan`.
 - **Launch:** `scripts/ablation/run_minimal.sh on|off`.
   - It waits until no other `examm_mt` has run for two checks 60 s apart.
   - It keeps the Mac awake.
@@ -207,6 +213,44 @@ take part in the nesting check).
     refused (`runner.pid`).
   - A distance fallback (too few finished runs) is used for that execution only and is never
     written to `distance_choice.txt`.
+
+**Still to do before the paper (15 Dec):**
+
+- [ ] **Pin one set of operator rates for the SOM, islands and cellular (15 Dec).** The SOM's
+  own crossover split (0.70 / 0.225 / 0.075) was a second variable besides the niching
+  structure. Pinning the rates isolates the SOM's effect. The rate sweep moves to the ideal tier.
+  Which rates to pin is decided by a majority vote over the runs already done, and the runs in
+  the minority are requeued.
+  - [x] Code: `OperatorRates` in `common/process_arguments.cxx` is the one definition, used by
+    the island, NEAT and SOM builders (0.70 / 0.20 / 0.10, and 0.70 / 0.30 / 0 for a single
+    niche). MAP-Elites takes its default mutation rate from it. The SOM's own split is removed.
+    Binaries built before this, including the frozen copies in the run folders, still run the
+    SOM at 0.225 / 0.075, so rebuild `build_noasan` before relaunching.
+  - [x] Census of every run in `SOMtoy/runs` (configured rates, realized shares from the genome
+    logs; mutation / intra / inter):
+
+    | Configured rates | Runs | Configs |
+    |---|---|---|
+    | 0.70 / 0.225 / 0.075 | 65 | SOM: quick 9 configs × 5, G20 pilot 4 × 5 |
+    | 0.70 / 0 / 0.30 | 34 | cellular 4 × 5, MAP-Elites 2 × 5, E1 MAP-Elites 4 |
+    | 0.70 / 0.20 / 0.10 | 25 | islands K > 1: quick 4 × 5, 13 Dec baselines 5 |
+    | 0.70 / 0.30 / 0 | 16 | one niche: steady state and Harada |
+    | crashed | 5 | 13 Dec `cea` baselines (before the cellular fix) |
+
+    - Only islands and SOMs with K > 1 can use both kinds of crossover, so only they can differ.
+      One niche, one genome per niche and MAP-Elites force 0.30 into one kind of crossover under
+      either choice.
+    - `som_5x9` (45 units of 1) realized 0.70 / 0 / 0.30: every crossover goes inter, as
+      cellular. Its draws are the same under either rate set, so it needs no rerun.
+    - So the vote is 60 SOM runs at 0.225 / 0.075 against 25 island runs at 0.20 / 0.10.
+  - [ ] Decide the rates (user). Majority by count: 0.225 / 0.075. Then rerun the 25 island runs
+    at those rates (needs a rate override in `OperatorRates`). EXAMM's defaults: 0.20 / 0.10.
+    Then rerun the 60 SOM runs (quick 8 configs × 5 = 40, G20 pilot 20).
+  - [ ] Requeue the minority runs, and rebuild the tables and comparisons that used them
+    (`compare_quick`, `quick_tables`, the borrowing default, the distance choice).
+  - The minimal tier has not been launched, so it only needs the chosen rates before launch.
+  - Still open: should the SOM partner rule also follow the islands (`--som_partner best`, the
+    best genome of the other niche) instead of today's random partner?
 
 ## Tier 3: quick (finishes in 16 hours on this Mac)
 
@@ -254,6 +298,18 @@ not the minimal tier, which is not launched.
 - Added 14 Dec, 22:19: `som_2x2_raw` and `som_4x4_raw` (5 reps each, 10 runs). With them, the raw SOM
   ladder covers K = 3, 4, 9, 16, 45, and scaled and raw can be compared at K = 4, 9 and 16. That
   makes 20 configurations and 100 runs in the folder.
+- Added 15 Dec, 08:00: three MAP-Elites grids, 5 reps each (15 runs), same binary and folder:
+  `map_45x1` (45 bins on hidden nodes, one on depth), `map_1x45` (one bin on hidden nodes, 45 on
+  depth) and `map_3x5c3` (15 cells of 3). Hidden nodes are integers, so 45 bins over [0, 18] can
+  fill at most 19 cells: `map_45x1` holds at most 19 genomes, not 45. Depth is an average and
+  reached 42 of 45 bins in the `map_9x5` runs.
+- Added 15 Dec, 08:05: seven SOM arms, 5 reps each (35 runs), borrowing off: `som_2x2_inclusion`,
+  `som_4x4_inclusion`, `som_5x9_scaled`, `som_5x9_inclusion`, and the 9x5 grid at all three
+  distances. Every distance is now run at K = 4, 9, 16 and 45. 30 configurations and 150 runs in
+  the folder.
+- Added 15 Dec, 08:07: `map_5x9` (5 reps), `map_9x5` transposed (5 bins on hidden nodes, 9 on
+  depth). It runs first; the 08:01 batch was stopped (two runs 5 minutes in, re-run) and its 50
+  runs start when `map_5x9` ends. 31 configurations and 155 runs in the folder.
 
 - **Size:** 13 configurations × 5 replicates = 65 runs (90 with the extension).
   - The runner reuses a baseline only if it returned the requested number of genomes (±10), so
@@ -571,8 +627,8 @@ flag, so every run here uses the strategies' current partner rules.
 - **Islands (task T2):** `--topology`, `--topology_seed` and `--topology_fallback`. In progress.
 - **Matching knobs for an islands-vs-SOM topology comparison.** These flags already exist; they
   are listed here because only that comparison needs them.
-  - `--som_p_intra 0.6667` gives intra 0.20 and inter 0.10 of children, the island split.
-    The SOM default, 0.75, gives intra 0.225 and inter 0.075.
+  - The operator rates match without a flag since 15 Dec: the SOM uses EXAMM's 0.70 / 0.20 /
+    0.10, as the islands.
   - `--som_partner best` takes the best genome of the partner unit, the island partner rule.
     The SOM default takes a random genome of the pool.
 - **Fallback:** topology arms would set `--topology_fallback intra` for both strategies.
