@@ -47,8 +47,8 @@ using std::vector;
  *
  * Parent selection for a target unit t (the toy's rule, EXAMM's operator rates):
  *   - with P(mutation): mutate a random genome of t;
- *   - otherwise crossover. With p_intra of crossovers both parents come from t (needs
- *     >= 2 genomes there); the rest take a random genome of t and a partner from the
+ *   - with P(intra crossover): both parents come from t (needs >= 2 genomes there);
+ *   - with P(inter crossover): take a random genome of t and a partner from the
  *     mating pool: the occupied out-neighbours of t in the mating topology (T3,
  *     --som_mating_topology, a NicheTopology over the units). Units do not need to be
  *     full to breed. If no neighbour is occupied, the fallback (--topology_fallback) is
@@ -72,9 +72,10 @@ using std::vector;
  * prototypes move on an insert) and the map health metrics stay on the lattice and
  * --som_no_wraparound, whatever the topology.
  *
- * For an islands-vs-SOM comparison at matched operator rates, set --som_p_intra 0.6667
- * (intra 0.20, inter 0.10 of children, as islands) and --som_partner best (the best genome of
- * the other niche, the island partner rule).
+ * The rates are EXAMM's, as the islands' (OperatorRates in process_arguments.cxx): mutation
+ * 0.70, intra 0.20, inter 0.10, and 0.70 / 0.30 / 0 with one unit. For an islands-vs-SOM
+ * comparison also set --som_partner best (the best genome of the other niche, the island
+ * partner rule).
  *
  * Lattice distances wrap around (2D torus, D2) unless wraparound is switched off:
  * Euclidean for the learning kernel, Manhattan for the mating radius.

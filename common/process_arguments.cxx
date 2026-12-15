@@ -8,6 +8,24 @@ using std::vector;
 #include "process_arguments.hxx"
 #include "rnn/generate_nn.hxx"
 
+namespace {
+// EXAMM's operator rates, the one definition every niching strategy (islands, NEAT, SOM) starts
+// from, so that a strategy cannot drift from EXAMM's defaults and a comparison between strategies
+// varies only the niching. Mutation 0.70, intra-niche crossover 0.20, inter-niche crossover 0.10.
+struct OperatorRates {
+    double mutation = 0.70;
+    double intra_crossover = 0.20;
+    double inter_crossover = 0.10;
+
+    // A single niche has no other niche to mate with: inter-niche crossover's share goes to
+    // intra-niche crossover (0.70 / 0.30 / 0).
+    void single_niche() {
+        intra_crossover += inter_crossover;
+        inter_crossover = 0.0;
+    }
+};
+}  // namespace
+
 EXAMM* generate_examm_from_arguments(
     const vector<string>& arguments, TimeSeriesSets* time_series_sets, WeightRules* weight_rules,
     RNN_Genome* seed_genome
@@ -178,12 +196,12 @@ IslandSpeciationStrategy* generate_island_speciation_strategy_from_arguments(
     get_argument(arguments, "--is_sweet", false, is_sweet);
 
 
-    double mutation_rate = 0.70, intra_island_co_rate = 0.20, inter_island_co_rate = 0.10;
-
+    OperatorRates rates;
     if (number_islands == 1) {
-        inter_island_co_rate = 0.0;
-        intra_island_co_rate = 0.30;
+        rates.single_niche();
     }
+    double mutation_rate = rates.mutation, intra_island_co_rate = rates.intra_crossover,
+           inter_island_co_rate = rates.inter_crossover;
     if (island_size == 1) {
         // Cellular EA: an island of one genome has no second parent inside it, so intra-island
         // crossover's share goes to inter-island crossover (mutation 0.70, inter 0.30). With a
@@ -267,14 +285,14 @@ NeatSpeciationStrategy* generate_neat_speciation_strategy_from_arguments(
     get_argument(arguments, "--neat_c2", false, neat_c2);
     double neat_c3 = 1;
     get_argument(arguments, "--neat_c3", false, neat_c3);
-    double mutation_rate = 0.70, intra_island_co_rate = 0.20, inter_island_co_rate = 0.10;
+    OperatorRates rates;
     vector<string> possible_node_types;
     get_argument_vector(arguments, "--possible_node_types", false, possible_node_types);
     int32_t is_harada_selection = 0;
     get_argument(arguments, "--is_harada_selection", false, is_harada_selection);
 
     NeatSpeciationStrategy* neat_strategy = new NeatSpeciationStrategy(
-        mutation_rate, intra_island_co_rate, inter_island_co_rate, seed_genome, species_threshold, fitness_threshold,
+        rates.mutation, rates.intra_crossover, rates.inter_crossover, seed_genome, species_threshold, fitness_threshold,
         neat_c1, neat_c2, neat_c3, possible_node_types, is_harada_selection
     );
     return neat_strategy;
@@ -336,26 +354,19 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     int32_t compress_interval = 50;
     get_argument(arguments, "--som_compress_interval", false, compress_interval);
 
-    // G3b: crossover is split by p_intra, the share of crossovers with both parents from the
-    // target unit (Research Plan D7: start at 0.75, sweep {0.5, 0.75, 1.0}).
-    double mutation_rate = 0.70;
-    double p_intra = 0.75;
-    get_argument(arguments, "--som_p_intra", false, p_intra);
-    if (p_intra < 0.0 || p_intra > 1.0) {
-        Log::fatal("--som_p_intra must be in [0, 1] (got %f)\n", p_intra);
-        exit(1);
-    }
+    // EXAMM's operator rates, as the islands: mutation 0.70, intra-unit crossover 0.20,
+    // inter-unit crossover 0.10 (one unit: 0.70 / 0.30 / 0).
+    OperatorRates rates;
     if (som_width * som_height == 1) {
-        p_intra = 1.0;  // one unit: every crossover is intra
+        rates.single_niche();
     }
-    double intra_rate = (1.0 - mutation_rate) * p_intra;
-    double inter_rate = (1.0 - mutation_rate) * (1.0 - p_intra);
 
     vector<string> possible_node_types;
     get_argument_vector(arguments, "--possible_node_types", false, possible_node_types);
 
     SomSpeciationStrategy* strategy = new SomSpeciationStrategy(
-        som_width, som_height, niche_size, mutation_rate, intra_rate, inter_rate, seed_genome, num_mutations,
+        som_width, som_height, niche_size, rates.mutation, rates.intra_crossover, rates.inter_crossover, seed_genome,
+        num_mutations,
         learning_rate, neighborhood_radius, learning_rate_decay, radius_decay, compress_interval, possible_node_types
     );
 
@@ -412,9 +423,9 @@ SomSpeciationStrategy* generate_som_speciation_strategy_from_arguments(
     //   --topology_fallback widen|intra|mutation  no occupied neighbour: widen the pool (default,
     //       pre-T3), intra-unit crossover (mutation if the unit holds one genome), or mutation.
     //       Same flag name as the island strategy (T2), whose default is intra; Part B arms set intra.
-    // Matched rates for islands vs SOM: --som_p_intra 0.6667 gives intra 0.20 and inter 0.10 of
-    // children, as islands do, and --som_partner best takes the best genome of the partner unit,
-    // as islands take the best genome of the other island.
+    // Matched to the islands: the operator rates always are (OperatorRates); --som_partner best
+    // also matches the partner rule, the best genome of the partner unit, as islands take the
+    // best genome of the other island.
     vector<string> mating_topology;
     if (get_argument_vector(arguments, "--som_mating_topology", false, mating_topology)) {
         if (mating_topology.empty()) {
@@ -524,7 +535,7 @@ MapElitesSpeciationStrategy* generate_map_elites_speciation_strategy_from_argume
     get_argument(arguments, "--number_islands", true, number_islands);
     int32_t initial_population = island_size * number_islands;
     get_argument(arguments, "--me_initial_population", false, initial_population);
-    double mutation_rate = 0.70;
+    double mutation_rate = OperatorRates().mutation;
     get_argument(arguments, "--me_mutation_rate", false, mutation_rate);
     int32_t num_mutations = 1;
     get_argument(arguments, "--num_mutations", false, num_mutations);
