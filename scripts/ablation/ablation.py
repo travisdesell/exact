@@ -281,15 +281,16 @@ STANDALONE_TIERS = {
     # SOM 2x2 and 4x4 at the raw distance were added on 14 Dec, after the first 25 runs, so the raw
     # SOM ladder covers K = 3, 4, 9, 16, 45 and the distance can be compared at K = 4 and 16 too.
     # MAP-Elites grids added 15 Dec: 45x1 (45 bins on hidden nodes, one on depth; hidden nodes are
-    # integers, so at most 19 of the 45 cells can fill), 1x45 (one bin on hidden nodes, 45 on depth)
-    # and 3x5c3 (15 cells of 3, N = 45). SOM arms added 15 Dec: inclusion at 2x2 and 4x4, 5x9 at
-    # scaled and inclusion, and the 9x5 grid (45 units, wider than tall) at all three distances, so
-    # every distance is run at K = 4, 9, 16 and 45.
+    # integers, so at most 19 of the 45 cells can fill), 1x45 (one bin on hidden nodes, 45 on depth),
+    # 3x5c3 (15 cells of 3, N = 45) and 5x9 (map_9x5 transposed: 5 bins on hidden nodes, 9 on
+    # depth). SOM arms added 15 Dec: inclusion at 2x2 and 4x4, 5x9 at scaled and inclusion, and the
+    # 9x5 grid (45 units, wider than tall) at all three distances, so every distance is run at
+    # K = 4, 9, 16 and 45.
     "quick_extra": dict(
         reps=5, datasets=["wind"],
         islands=[(5, 9)],
         island_variants=[],
-        map_elites=[(3, 3, 5), (45, 1, None), (1, 45, None), (3, 5, 3)],
+        map_elites=[(3, 3, 5), (45, 1, None), (1, 45, None), (3, 5, 3), (5, 9, None)],
         som=[((1, 3), "raw"), ((5, 9), "raw"), ((2, 2), "raw"), ((4, 4), "raw"),
              ((4, 4), "inclusion"), ((2, 2), "inclusion"), ((5, 9), "scaled"), ((5, 9), "inclusion"),
              ((9, 5), "raw"), ((9, 5), "scaled"), ((9, 5), "inclusion")],
